@@ -1,10 +1,8 @@
-# Epistole
+# Open Merge
 
 A free, open-source mail merge for Gmail that runs inside Google Sheets.
 Your recipients live in a spreadsheet, your email is an ordinary Gmail draft,
 and one click sends a personalized copy to every row.
-
-*Epistole* (ἐπιστολή) is Greek for "letter."
 
 > **Status: early.** The merge, scheduling and tracking logic passes an
 > automated test suite that runs against simulated Sheets and Gmail services.
@@ -25,7 +23,7 @@ and one click sends a personalized copy to every row.
 - Writes `EMAIL_SENT` in a **Merge status** column and never emails a row
   that already has a status, so running it twice is safe.
 - Tracks **replies and bounces**, and optionally **opens**.
-- Labels every sent thread `Epistole` in Gmail.
+- Labels every sent thread `Open Merge` in Gmail.
 - Skips rows hidden by a filter, so a filter is how you pick a segment.
 - Uses columns named `CC` and `BCC` if they exist, and an optional reply-to
   address.

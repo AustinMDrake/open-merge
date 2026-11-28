@@ -1,6 +1,6 @@
 /**
- * EPISTOLE: a free mail merge for Gmail that lives inside a Google Sheet.
- * https://github.com/AustinMDrake/epistole-mail-merge  (MIT License)
+ * OPEN MERGE: a free mail merge for Gmail that lives inside a Google Sheet.
+ * https://github.com/AustinMDrake/open-merge  (MIT License)
  *
  * @OnlyCurrentDoc  Limits spreadsheet access to the sheet this script is
  * attached to, instead of every spreadsheet in the account.
@@ -31,7 +31,7 @@
  *   - Schedules a merge for later, and can carry on the next day by itself
  *     when Gmail's daily limit is reached.
  *   - Can create drafts for review instead of sending.
- *   - Labels every sent thread "Epistole" in Gmail.
+ *   - Labels every sent thread "Open Merge" in Gmail.
  *   - Mail Merge > Check replies & bounces updates the status column to
  *     RESPONDED or BOUNCED.
  *   - Optional open tracking (EMAIL_OPENED). Needs a one-time web app
@@ -46,11 +46,11 @@ const STATUS = {
 const MAX_RUNTIME_MS = 4.5 * 60 * 1000;   // Apps Script kills a run at 6 minutes
 const MAX_DRAFTS_LISTED = 30;
 const MARKER_RE = /\{\{([^{}]{1,200})\}\}/g;
-const LABEL_NAME = 'Epistole';
-const TRIGGER_HANDLER = 'epistoleScheduledRun';
-const PROP_JOB = 'epistole.job';
-const PROP_LAST_RUN = 'epistole.lastRun';
-const PROP_TRACK_URL = 'epistole.trackingUrl';
+const LABEL_NAME = 'Open Merge';
+const TRIGGER_HANDLER = 'openMergeScheduledRun';
+const PROP_JOB = 'openmerge.job';
+const PROP_LAST_RUN = 'openmerge.lastRun';
+const PROP_TRACK_URL = 'openmerge.trackingUrl';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESUMES = 30;
 
@@ -69,7 +69,7 @@ function onOpen() {
 }
 
 function showSidebar() {
-  const html = HtmlService.createHtmlOutput(SIDEBAR_HTML).setTitle('Epistole Mail Merge');
+  const html = HtmlService.createHtmlOutput(SIDEBAR_HTML).setTitle('Open Merge');
   SpreadsheetApp.getUi().showSidebar(html);
 }
 
@@ -418,7 +418,7 @@ function queueJob_(cfg, atMs, carry) {
 }
 
 /** Runs from a time trigger. Nobody is watching, so it reports by email. */
-function epistoleScheduledRun() {
+function openMergeScheduledRun() {
   const doc = PropertiesService.getDocumentProperties();
   deleteJobTriggers_();
   const raw = doc.getProperty(PROP_JOB);
@@ -481,7 +481,7 @@ function finishJob_(text) {
       const ss = SpreadsheetApp.getActive();
       GmailApp.sendEmail(
         Session.getEffectiveUser().getEmail(),
-        'Epistole: scheduled merge report for "' + ss.getName() + '"',
+        'Open Merge: scheduled merge report for "' + ss.getName() + '"',
         text + '\n\n' + ss.getUrl()
       );
     }
