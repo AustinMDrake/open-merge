@@ -20,7 +20,7 @@
  *      Put {{Column Header}} wherever a value from the sheet should go,
  *      in the subject or the body: "Hi {{First Name}},"
  *   2. Mail Merge > Start mail merge, pick the draft, send yourself a test,
- *      then send.
+ *      then send now or schedule it.
  *
  * WHAT IT DOES
  *   - Keeps the draft's formatting, links, inline images and attachments.
@@ -28,17 +28,31 @@
  *     that already has a status, so it is safe to run again.
  *   - Skips rows hidden by a filter or hidden by hand (filter = segment).
  *   - Optional columns named CC and BCC are used if they exist.
+ *   - Schedules a merge for later, and can carry on the next day by itself
+ *     when Gmail's daily limit is reached.
+ *   - Can create drafts for review instead of sending.
+ *   - Labels every sent thread "Epistole" in Gmail.
  *   - Mail Merge > Check replies & bounces updates the status column to
  *     RESPONDED or BOUNCED.
- *   - Stops cleanly at Gmail's daily limit; run it again the next day and
- *     it picks up where it left off.
+ *   - Optional open tracking (EMAIL_OPENED). Needs a one-time web app
+ *     deployment; see the README. Open tracking is approximate by nature.
  */
 
 const STATUS_HEADER = 'Merge status';
-const STATUS = { SENT: 'EMAIL_SENT', RESPONDED: 'RESPONDED', BOUNCED: 'BOUNCED', ERROR: 'ERROR' };
+const STATUS = {
+  SENT: 'EMAIL_SENT', OPENED: 'EMAIL_OPENED', RESPONDED: 'RESPONDED',
+  BOUNCED: 'BOUNCED', DRAFT: 'DRAFT_CREATED', ERROR: 'ERROR'
+};
 const MAX_RUNTIME_MS = 4.5 * 60 * 1000;   // Apps Script kills a run at 6 minutes
 const MAX_DRAFTS_LISTED = 30;
 const MARKER_RE = /\{\{([^{}]{1,200})\}\}/g;
+const LABEL_NAME = 'Epistole';
+const TRIGGER_HANDLER = 'epistoleScheduledRun';
+const PROP_JOB = 'epistole.job';
+const PROP_LAST_RUN = 'epistole.lastRun';
+const PROP_TRACK_URL = 'epistole.trackingUrl';
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_RESUMES = 30;
 
 /* ------------------------------------------------------------------ */
 /* Menu                                                                */
@@ -55,7 +69,7 @@ function onOpen() {
 }
 
 function showSidebar() {
-  const html = HtmlService.createHtmlOutput(SIDEBAR_HTML).setTitle('Mail Merge');
+  const html = HtmlService.createHtmlOutput(SIDEBAR_HTML).setTitle('Epistole Mail Merge');
   SpreadsheetApp.getUi().showSidebar(html);
 }
 
@@ -85,6 +99,9 @@ function getSetup() {
   let aliases = [];
   try { aliases = GmailApp.getAliases(); } catch (e) { aliases = []; }
 
+  const user = PropertiesService.getUserProperties();
+  const doc = PropertiesService.getDocumentProperties();
+
   return {
     sheetId: sheet.getSheetId(),
     sheetName: sheet.getName(),
@@ -93,7 +110,11 @@ function getSetup() {
     drafts: drafts,
     aliases: aliases,
     me: Session.getEffectiveUser().getEmail(),
-    senderName: PropertiesService.getUserProperties().getProperty('senderName') || '',
+    senderName: user.getProperty('senderName') || '',
+    replyTo: user.getProperty('replyTo') || '',
+    trackingUrl: doc.getProperty(PROP_TRACK_URL) || '',
+    job: describeJob_(),
+    lastRun: doc.getProperty(PROP_LAST_RUN) || '',
     quota: MailApp.getRemainingDailyQuota(),
     ready: emailColumn ? countReady(sheet.getSheetId(), emailColumn) : 0
   };
@@ -108,16 +129,97 @@ function countReady(sheetId, emailColumn) {
 }
 
 /**
- * cfg = { sheetId, draftId, emailColumn, senderName, from, test }
+ * cfg = { sheetId, draftId, emailColumn, senderName, from, replyTo,
+ *         mode: 'send' | 'draft', track, autoResume, test }
  * test: true sends the first pending row's email to yourself and marks nothing.
  */
 function sendMerge(cfg) {
+  const c = cleanConfig_(cfg);
+  if (!c.test && describeJob_()) {
+    throw new Error('A scheduled merge is waiting on this spreadsheet. Cancel it before starting another.');
+  }
+  const res = runLocked_(c);
+  if (!c.test && c.autoResume && res.quotaHit && res.remaining > 0) {
+    res.resumeAt = queueJob_(c, Date.now() + DAY_MS + 5 * 60 * 1000, { sent: 0, failed: 0, resumes: 1 });
+  }
+  return res;
+}
+
+/** Queue the merge to run by itself at whenMs (milliseconds since 1970). */
+function scheduleMerge(cfg, whenMs) {
+  const c = cleanConfig_(cfg);
+  c.test = false;
+  const at = Number(whenMs);
+  if (!at || isNaN(at) || at < Date.now() + 60 * 1000) {
+    throw new Error('Pick a time at least a couple of minutes from now.');
+  }
+  if (describeJob_()) throw new Error('A scheduled merge is already waiting. Cancel it first.');
+
+  // Check everything now, so problems surface while you are still here.
+  const sheet = getSheetById_(c.sheetId);
+  const table = readTable_(sheet);
+  if (table.headers.indexOf(c.emailColumn) < 0) throw new Error('Could not find the column "' + c.emailColumn + '".');
+  checkMarkers_(loadTemplate_(c.draftId), table.headers);
+
+  queueJob_(c, at, null);
+  return describeJob_();
+}
+
+function cancelSchedule() {
+  deleteJobTriggers_();
+  PropertiesService.getDocumentProperties().deleteProperty(PROP_JOB);
+  return null;
+}
+
+/** Save (or clear, with '') the web app URL used for open tracking. */
+function saveTrackingUrl(url) {
+  const doc = PropertiesService.getDocumentProperties();
+  let u = String(url || '').trim();
+  if (!u) { doc.deleteProperty(PROP_TRACK_URL); return ''; }
+  u = u.split('?')[0].replace(/\/a\/macros\/[^/]+\//, '/macros/');
+  if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(u)) {
+    throw new Error('That is not a web app URL. It should look like https://script.google.com/macros/s/…/exec');
+  }
+  doc.setProperty(PROP_TRACK_URL, u);
+  return u;
+}
+
+/* ------------------------------------------------------------------ */
+/* The merge                                                           */
+/* ------------------------------------------------------------------ */
+
+function cleanConfig_(cfg) {
+  cfg = cfg || {};
+  const c = {
+    sheetId: Number(cfg.sheetId),
+    draftId: String(cfg.draftId || ''),
+    emailColumn: String(cfg.emailColumn || ''),
+    senderName: String(cfg.senderName || '').trim(),
+    from: String(cfg.from || ''),
+    replyTo: String(cfg.replyTo || '').trim(),
+    mode: cfg.mode === 'draft' ? 'draft' : 'send',
+    track: !!cfg.track,
+    autoResume: !!cfg.autoResume,
+    test: !!cfg.test
+  };
+  if (!c.draftId) throw new Error('Pick a Gmail draft to use as the template.');
+  if (c.replyTo) {
+    try { parseRecipients_(c.replyTo); } catch (e) { throw new Error('Reply-to: ' + e.message); }
+  }
+  if (c.mode === 'draft') { c.track = false; c.autoResume = false; }
+  if (c.track && !PropertiesService.getDocumentProperties().getProperty(PROP_TRACK_URL)) {
+    throw new Error('Open tracking is not set up yet. Click "Set up" next to it, or untick it.');
+  }
+  return c;
+}
+
+function runLocked_(c) {
   const lock = LockService.getDocumentLock();
   if (!lock.tryLock(2000)) {
     throw new Error('A merge is already running on this spreadsheet. Wait for it to finish.');
   }
   try {
-    return runMerge_(cfg);
+    return runMerge_(c);
   } finally {
     lock.releaseLock();
   }
@@ -125,7 +227,8 @@ function sendMerge(cfg) {
 
 function runMerge_(cfg) {
   const started = Date.now();
-  const test = !!cfg.test;
+  const test = cfg.test;
+  const drafting = cfg.mode === 'draft';
   const sheet = getSheetById_(cfg.sheetId);
   const table = readTable_(sheet);
 
@@ -139,9 +242,13 @@ function runMerge_(cfg) {
   if (!test && statusIdx < 0) statusIdx = addStatusColumn_(sheet, table.headers.length);
 
   const todo = eligibleRows_(sheet, table, emailIdx, statusIdx);
-  const res = { sent: 0, failed: 0, remaining: 0, errors: [], timedOut: false, quotaHit: false, test: test };
+  const res = {
+    sent: 0, failed: 0, remaining: 0, errors: [], timedOut: false, quotaHit: false,
+    test: test, mode: cfg.mode
+  };
   if (!todo.length) {
     res.note = 'Nothing to send: every visible row with an email address already has a status.';
+    res.quota = MailApp.getRemainingDailyQuota();
     return res;
   }
 
@@ -149,16 +256,28 @@ function runMerge_(cfg) {
   const ccIdx = keys.indexOf('cc');
   const bccIdx = keys.indexOf('bcc');
   const me = Session.getEffectiveUser().getEmail();
-  const tz = Session.getScriptTimeZone();
+  const tz = SpreadsheetApp.getActive().getSpreadsheetTimeZone();
 
-  const senderName = String(cfg.senderName || '').trim();
-  if (!test) PropertiesService.getUserProperties().setProperty('senderName', senderName);
+  if (!test) {
+    const user = PropertiesService.getUserProperties();
+    user.setProperty('senderName', cfg.senderName);
+    user.setProperty('replyTo', cfg.replyTo);
+  }
   let from = '';
   if (cfg.from && cfg.from !== me) {
     if (GmailApp.getAliases().indexOf(cfg.from) < 0) {
       throw new Error(cfg.from + ' is not set up as a "Send mail as" address in your Gmail settings.');
     }
     from = cfg.from;
+  }
+
+  const trackUrl = (cfg.track && !test)
+    ? PropertiesService.getDocumentProperties().getProperty(PROP_TRACK_URL) : '';
+
+  let label = null;
+  if (!test && !drafting) {
+    try { label = GmailApp.getUserLabelByName(LABEL_NAME) || GmailApp.createLabel(LABEL_NAME); }
+    catch (e) { label = null; }
   }
 
   let quota = MailApp.getRemainingDailyQuota();
@@ -181,7 +300,7 @@ function runMerge_(cfg) {
       const to = parseRecipients_(item.to);
       const cc = ccIdx >= 0 ? parseRecipients_(item.row[ccIdx], true) : [];
       const bcc = bccIdx >= 0 ? parseRecipients_(item.row[bccIdx], true) : [];
-      const needed = test ? 1 : to.length + cc.length + bcc.length;
+      const needed = test ? 1 : (drafting ? 0 : to.length + cc.length + bcc.length);
       if (needed > quota) {
         res.quotaHit = true;
         res.remaining = todo.length - i;
@@ -190,12 +309,17 @@ function runMerge_(cfg) {
 
       const subject = fillTemplate_(template.subject, data, false);
       const plain = fillTemplate_(template.plain, data, false);
+      let html = fillTemplate_(template.html, data, true);
+      const token = trackUrl ? newToken_() : '';
+      if (token) html += trackingPixel_(trackUrl, cfg.sheetId, token);
+
       const options = {
-        htmlBody: fillTemplate_(template.html, data, true),
+        htmlBody: html,
         attachments: template.attachments,
         inlineImages: template.inlineImages
       };
-      if (senderName) options.name = senderName;
+      if (cfg.senderName) options.name = cfg.senderName;
+      if (cfg.replyTo) options.replyTo = cfg.replyTo;
       if (from) options.from = from;
 
       if (test) {
@@ -210,16 +334,35 @@ function runMerge_(cfg) {
       if (cc.length) options.cc = cc.join(',');
       if (bcc.length) options.bcc = bcc.join(',');
 
-      // Sending through a draft (instead of sendEmail) hands back the sent
-      // message, which is how replies and bounces get matched to a row later.
-      draft = GmailApp.createDraft(to.join(','), subject, plain, options);
-      const sent = draft.send();
-      draft = null;
-      quota -= needed;
-
       const stamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm');
-      cell.setValue(STATUS.SENT).setNote('Sent ' + stamp + '\nthread:' + sent.getThread().getId());
-      res.sent++;
+      draft = GmailApp.createDraft(to.join(','), subject, plain, options);
+
+      if (drafting) {
+        draft = null;
+        cell.setValue(STATUS.DRAFT).setNote('Draft created ' + stamp);
+        res.sent++;
+      } else {
+        // Sending through a draft (instead of sendEmail) hands back the sent
+        // message, which is how replies and bounces get matched to a row later.
+        const sent = draft.send();
+        draft = null;
+        quota -= needed;
+
+        // The email is out. Nothing below may turn this row into an ERROR,
+        // or the next run would send it a second time.
+        let threadId = '';
+        try {
+          const thread = sent.getThread();
+          threadId = thread.getId();
+          if (label) thread.addLabel(label);
+        } catch (ignore) { /* keep going: the send itself succeeded */ }
+
+        let note = 'Sent ' + stamp;
+        if (threadId) note += '\nthread:' + threadId;
+        if (token) note += '\nid:' + token;
+        cell.setValue(STATUS.SENT).setNote(note);
+        res.sent++;
+      }
     } catch (e) {
       if (draft) { try { draft.deleteDraft(); } catch (ignore) { /* nothing to clean up */ } }
       const msg = String((e && e.message) || e);
@@ -238,6 +381,169 @@ function runMerge_(cfg) {
 
   res.quota = MailApp.getRemainingDailyQuota();
   return res;
+}
+
+/* ------------------------------------------------------------------ */
+/* Scheduling                                                          */
+/* ------------------------------------------------------------------ */
+
+function describeJob_() {
+  const raw = PropertiesService.getDocumentProperties().getProperty(PROP_JOB);
+  if (!raw) return null;
+  try {
+    const job = JSON.parse(raw);
+    return { at: job.at, mode: job.cfg.mode, sent: job.sent || 0, continuing: (job.resumes || 0) > 0 };
+  } catch (e) {
+    return null;
+  }
+}
+
+function deleteJobTriggers_() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === TRIGGER_HANDLER) ScriptApp.deleteTrigger(t);
+  });
+}
+
+function queueJob_(cfg, atMs, carry) {
+  deleteJobTriggers_();
+  carry = carry || {};
+  const job = {
+    cfg: cfg, at: atMs,
+    sent: carry.sent || 0, failed: carry.failed || 0,
+    resumes: carry.resumes || 0, retries: carry.retries || 0
+  };
+  PropertiesService.getDocumentProperties().setProperty(PROP_JOB, JSON.stringify(job));
+  ScriptApp.newTrigger(TRIGGER_HANDLER).timeBased().at(new Date(atMs)).create();
+  return atMs;
+}
+
+/** Runs from a time trigger. Nobody is watching, so it reports by email. */
+function epistoleScheduledRun() {
+  const doc = PropertiesService.getDocumentProperties();
+  deleteJobTriggers_();
+  const raw = doc.getProperty(PROP_JOB);
+  if (!raw) return;
+
+  let job;
+  try { job = JSON.parse(raw); } catch (e) { doc.deleteProperty(PROP_JOB); return; }
+
+  let res;
+  try {
+    res = runLocked_(job.cfg);
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/already running/i.test(msg) && (job.retries || 0) < 6) {
+      job.retries = (job.retries || 0) + 1;
+      queueJob_(job.cfg, Date.now() + 5 * 60 * 1000, job);
+      return;
+    }
+    doc.deleteProperty(PROP_JOB);
+    finishJob_('The scheduled merge did not run: ' + msg);
+    return;
+  }
+
+  job.sent = (job.sent || 0) + res.sent;
+  job.failed = (job.failed || 0) + res.failed;
+  const progressed = res.sent + res.failed > 0;
+
+  if (res.timedOut && res.remaining > 0 && progressed) {
+    queueJob_(job.cfg, Date.now() + 60 * 1000, job);
+    return;
+  }
+  if (res.quotaHit && res.remaining > 0 && job.cfg.autoResume && (job.resumes || 0) < MAX_RESUMES) {
+    job.resumes = (job.resumes || 0) + 1;
+    queueJob_(job.cfg, Date.now() + DAY_MS + 5 * 60 * 1000, job);
+    recordLastRun_('Sent ' + job.sent + ' so far. Reached the daily limit with ' + res.remaining +
+      ' to go; continuing in about 24 hours.');
+    return;
+  }
+
+  doc.deleteProperty(PROP_JOB);
+  let text = job.cfg.mode === 'draft'
+    ? 'Created ' + job.sent + ' drafts.'
+    : 'Sent ' + job.sent + ' emails.';
+  if (job.failed) text += ' ' + job.failed + ' rows failed and are marked ERROR in the sheet.';
+  if (res.remaining > 0) text += ' Stopped with ' + res.remaining + ' rows left' +
+    (res.quotaHit ? ' at the daily sending limit.' : '.');
+  if (res.note && !job.sent && !job.failed) text = res.note;
+  finishJob_(text);
+}
+
+function recordLastRun_(text) {
+  const stamp = Utilities.formatDate(new Date(), SpreadsheetApp.getActive().getSpreadsheetTimeZone(), 'MMM d, HH:mm');
+  PropertiesService.getDocumentProperties().setProperty(PROP_LAST_RUN, stamp + ': ' + text);
+}
+
+function finishJob_(text) {
+  recordLastRun_(text);
+  try {
+    if (MailApp.getRemainingDailyQuota() > 0) {
+      const ss = SpreadsheetApp.getActive();
+      GmailApp.sendEmail(
+        Session.getEffectiveUser().getEmail(),
+        'Epistole: scheduled merge report for "' + ss.getName() + '"',
+        text + '\n\n' + ss.getUrl()
+      );
+    }
+  } catch (ignore) { /* the report is a courtesy; the merge result is in the sheet */ }
+}
+
+/* ------------------------------------------------------------------ */
+/* Open tracking                                                       */
+/* ------------------------------------------------------------------ */
+
+function newToken_() {
+  return Utilities.getUuid().replace(/-/g, '').slice(0, 16).toLowerCase();
+}
+
+function trackingPixel_(url, sheetId, token) {
+  return '<img src="' + url + '?e=' + token + '&amp;s=' + sheetId +
+    '" width="1" height="1" alt="" style="width:1px;height:1px;border:0;opacity:0">';
+}
+
+/**
+ * Web app entry point. A recipient's mail program requests the tracking
+ * image, which lands here. Always answers with an empty page.
+ */
+function doGet(e) {
+  try { recordOpen_((e && e.parameter) || {}); } catch (ignore) { /* never show an error */ }
+  return ContentService.createTextOutput('');
+}
+
+function recordOpen_(params) {
+  const token = String(params.e || '');
+  if (!/^[a-f0-9]{16}$/.test(token)) return false;
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) return false;
+  const sheetId = Number(params.s);
+  const sheet = ss.getSheets().filter(function (s) { return s.getSheetId() === sheetId; })[0];
+  if (!sheet || sheet.getLastRow() < 2) return false;
+
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0]
+    .map(function (h) { return String(h).trim(); });
+  const statusIdx = findStatusIdx_(headers);
+  if (statusIdx < 0) return false;
+
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return false;
+  try {
+    const range = sheet.getRange(2, statusIdx + 1, sheet.getLastRow() - 1, 1);
+    const notes = range.getNotes();
+    const values = range.getValues();
+    for (let r = 0; r < notes.length; r++) {
+      if (String(notes[r][0] || '').indexOf('id:' + token) < 0) continue;
+      if (String(values[r][0]).trim() === STATUS.SENT) {
+        const stamp = Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm');
+        sheet.getRange(r + 2, statusIdx + 1)
+          .setValue(STATUS.OPENED)
+          .setNote(notes[r][0] + '\nOpened ' + stamp);
+      }
+      return true;
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -265,7 +571,8 @@ function updateTracking() {
   let responded = 0, bounced = 0, checked = 0, stoppedEarly = false;
 
   for (let r = 0; r < values.length; r++) {
-    if (String(values[r][0]).trim() !== STATUS.SENT) continue;
+    const current = String(values[r][0]).trim();
+    if (current !== STATUS.SENT && current !== STATUS.OPENED) continue;
     const m = /thread:(\S+)/.exec(notes[r][0] || '');
     if (!m) continue;
     if (Date.now() - started > MAX_RUNTIME_MS) { stoppedEarly = true; break; }
@@ -490,49 +797,76 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
 <style>
   * { box-sizing: border-box; }
   body { font: 13px/1.45 "Google Sans", Roboto, Arial, sans-serif; color: #202124; margin: 0; padding: 14px 14px 24px; }
-  label { display: block; font-weight: 600; margin: 14px 0 4px; }
+  label.field { display: block; font-weight: 600; margin: 14px 0 4px; }
+  label.check { display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+  label.check input { margin-top: 3px; }
   .hint { color: #5f6368; font-size: 12px; margin-top: 4px; }
-  input[type=text], select { width: 100%; padding: 7px 8px; border: 1px solid #c4c7c5; border-radius: 6px; font: inherit; background: #fff; }
+  input[type=text], input[type=datetime-local], select { width: 100%; padding: 7px 8px; border: 1px solid #c4c7c5; border-radius: 6px; font: inherit; background: #fff; }
   .row { display: flex; gap: 6px; }
-  .row select { flex: 1; min-width: 0; }
+  .row select, .row input { flex: 1; min-width: 0; }
   button { font: inherit; font-weight: 600; border-radius: 18px; padding: 8px 14px; cursor: pointer; border: 1px solid #c4c7c5; background: #fff; color: #0b57d0; }
   button.icon { border-radius: 6px; padding: 6px 9px; }
   button.primary { background: #0b57d0; border-color: #0b57d0; color: #fff; }
   button.armed { background: #b3261e; border-color: #b3261e; color: #fff; }
+  button.link { border: 0; padding: 0; background: none; font-weight: 400; text-decoration: underline; }
   button:disabled { opacity: .5; cursor: default; }
-  .summary { margin-top: 16px; padding: 10px 12px; background: #f0f4f9; border-radius: 8px; }
-  .summary b { font-size: 20px; }
+  .box { margin-top: 14px; padding: 10px 12px; background: #f0f4f9; border-radius: 8px; }
+  .box b.big { font-size: 20px; }
+  .warn { background: #fef7e0; }
   .actions { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
+  h3 { font-size: 13px; margin: 18px 0 2px; }
   #msg { margin-top: 14px; padding: 10px 12px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; display: none; }
   #msg.info { display: block; background: #f0f4f9; }
   #msg.ok { display: block; background: #e6f4ea; color: #0d652d; }
   #msg.err { display: block; background: #fce8e6; color: #b3261e; }
   code { background: #f1f3f4; padding: 1px 4px; border-radius: 4px; }
+  .hidden { display: none; }
 </style>
 </head>
 <body>
   <div class="hint">Sheet: <span id="sheetName">…</span></div>
 
-  <label for="draft">Email template (Gmail draft)</label>
+  <div id="job" class="box warn hidden">
+    <span id="jobText"></span>
+    <div style="margin-top:8px"><button id="cancelJob">Cancel it</button></div>
+  </div>
+
+  <label class="field" for="draft">Email template (Gmail draft)</label>
   <div class="row">
     <select id="draft"></select>
     <button class="icon" id="refresh" title="Reload drafts and sheet">&#8635;</button>
   </div>
   <div class="hint">Write <code>{{Column Header}}</code> in the draft's subject or body to insert that column's value.</div>
 
-  <label for="emailColumn">Column with email addresses</label>
+  <label class="field" for="emailColumn">Column with email addresses</label>
   <select id="emailColumn"></select>
 
-  <label for="senderName">Sender name</label>
+  <label class="field" for="senderName">Sender name</label>
   <input type="text" id="senderName" placeholder="Leave blank to use your Gmail name">
 
-  <div id="fromWrap" style="display:none">
-    <label for="from">Send from</label>
+  <label class="field" for="replyTo">Reply-to address</label>
+  <input type="text" id="replyTo" placeholder="Leave blank to get replies yourself">
+
+  <div id="fromWrap" class="hidden">
+    <label class="field" for="from">Send from</label>
     <select id="from"></select>
   </div>
 
-  <div class="summary">
-    <b id="ready">–</b> emails ready to send<br>
+  <h3>Options</h3>
+  <label class="check"><input type="checkbox" id="optDraft"><span>Create drafts for me to review, instead of sending</span></label>
+  <label class="check"><input type="checkbox" id="optResume"><span>If I reach Gmail's daily limit, send the rest tomorrow automatically</span></label>
+  <label class="check"><input type="checkbox" id="optTrack" disabled><span>Track opens <button class="link" id="trackToggle" type="button">Set up</button></span></label>
+  <div id="trackBox" class="box hidden">
+    One-time setup. In the Apps Script editor: <b>Deploy &gt; New deployment &gt; Web app</b>. Set <b>Execute as</b> to <i>Me</i> and <b>Who has access</b> to <i>Anyone</i>. Deploy, copy the web app URL, and paste it here.
+    <div class="row" style="margin-top:8px">
+      <input type="text" id="trackUrl" placeholder="https://script.google.com/macros/s/…/exec">
+      <button class="icon" id="trackSave">Save</button>
+    </div>
+    <div class="hint">Opens are approximate: some mail programs block the tracking image and others load it automatically. Looking at your own sent copy counts as an open.</div>
+  </div>
+
+  <div class="box">
+    <b class="big" id="ready">–</b> <span id="readyWord">emails ready to send</span><br>
     <span class="hint">Gmail will let you send <span id="quota">–</span> more today.</span>
   </div>
 
@@ -541,12 +875,23 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     <button id="send" class="primary">Send emails</button>
   </div>
 
+  <h3>Or schedule it</h3>
+  <div class="row">
+    <input type="datetime-local" id="when">
+    <button class="icon" id="schedule">Schedule</button>
+  </div>
+  <div class="hint">Runs by itself, even with this spreadsheet closed, within about 15 minutes of the time you pick. You get an email report when it finishes.</div>
+
+  <div class="hint" id="lastRun"></div>
   <div id="msg"></div>
 
 <script>
-  var S = { sheetId: null, busy: false, armed: false, ready: 0, quota: 0, totals: null };
+  var S = { sheetId: null, busy: false, armed: false, ready: 0, quota: 0, totals: null, job: null, trackingUrl: '' };
 
   function el(id) { return document.getElementById(id); }
+  function show(id, on) { el(id).className = el(id).className.replace(/ ?hidden/g, '') + (on ? '' : ' hidden'); }
+  function when(ms) { return new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
+  function drafting() { return el('optDraft').checked; }
 
   function setMsg(text, kind) {
     var m = el('msg');
@@ -556,21 +901,42 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
 
   function setBusy(b) {
     S.busy = b;
-    ['test', 'send', 'refresh', 'draft', 'emailColumn'].forEach(function (id) { el(id).disabled = b; });
-    if (!b) paintSend();
+    ['refresh', 'draft', 'emailColumn', 'cancelJob', 'trackSave'].forEach(function (id) { el(id).disabled = b; });
+    paint();
   }
 
-  function disarm() { S.armed = false; paintSend(); }
+  function disarm() { S.armed = false; paint(); }
 
-  function paintSend() {
-    var n = Math.min(S.ready, S.quota);
+  function paint() {
+    var d = drafting();
+    var n = d ? S.ready : Math.min(S.ready, S.quota);
+    var noun = d ? 'drafts' : 'emails';
+    var blocked = S.busy || !el('draft').value || !!S.job;
+
     var b = el('send');
     b.className = S.armed ? 'armed' : 'primary';
-    b.textContent = S.armed ? 'Confirm: send ' + n + ' emails now' : 'Send ' + n + ' emails';
-    b.disabled = S.busy || n < 1 || !el('draft').value;
+    b.textContent = S.armed
+      ? 'Confirm: ' + (d ? 'create ' : 'send ') + n + ' ' + noun + ' now'
+      : (d ? 'Create ' : 'Send ') + n + ' ' + noun;
+    b.disabled = blocked || n < 1;
+    el('schedule').disabled = blocked || S.ready < 1;
     el('test').disabled = S.busy || S.ready < 1 || !el('draft').value;
+
+    el('optTrack').disabled = d || !S.trackingUrl;
+    el('optResume').disabled = d;
+    if (d) { el('optTrack').checked = false; el('optResume').checked = false; }
+    if (!S.trackingUrl) el('optTrack').checked = false;
+    el('trackToggle').textContent = S.trackingUrl ? 'Change setup' : 'Set up';
+
     el('ready').textContent = S.ready;
+    el('readyWord').textContent = d ? 'drafts ready to create' : 'emails ready to send';
     el('quota').textContent = S.quota;
+
+    show('job', !!S.job);
+    if (S.job) {
+      el('jobText').textContent = (S.job.continuing ? 'The rest of your merge will continue ' : 'A merge is scheduled for ') +
+        when(S.job.at) + '.';
+    }
   }
 
   function fillSelect(sel, items, selected) {
@@ -585,8 +951,8 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   }
 
   function fail(e) {
+    S.armed = false;
     setBusy(false);
-    disarm();
     setMsg((e && e.message) || String(e), 'err');
   }
 
@@ -600,13 +966,18 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     S.sheetId = d.sheetId;
     S.ready = d.ready;
     S.quota = d.quota;
+    S.job = d.job;
+    S.trackingUrl = d.trackingUrl;
     el('sheetName').textContent = d.sheetName;
+    el('lastRun').textContent = d.lastRun ? 'Last scheduled run. ' + d.lastRun : '';
     var keepDraft = el('draft').value;
     fillSelect(el('draft'), d.drafts.map(function (x) { return { value: x.id, label: x.subject }; }), keepDraft);
     fillSelect(el('emailColumn'), d.columns.map(function (c) { return { value: c, label: c }; }), d.emailColumn);
     if (!el('senderName').value) el('senderName').value = d.senderName;
+    if (!el('replyTo').value) el('replyTo').value = d.replyTo;
+    if (!el('trackUrl').value) el('trackUrl').value = d.trackingUrl;
     if (d.aliases.length) {
-      el('fromWrap').style.display = 'block';
+      show('fromWrap', true);
       fillSelect(el('from'), [d.me].concat(d.aliases).map(function (a) { return { value: a, label: a }; }), d.me);
     }
     setBusy(false);
@@ -625,19 +996,24 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
       draftId: el('draft').value,
       emailColumn: el('emailColumn').value,
       senderName: el('senderName').value,
-      from: el('fromWrap').style.display === 'none' ? '' : el('from').value,
+      replyTo: el('replyTo').value,
+      from: /hidden/.test(el('fromWrap').className) ? '' : el('from').value,
+      mode: drafting() ? 'draft' : 'send',
+      track: el('optTrack').checked,
+      autoResume: el('optResume').checked,
       test: test
     };
   }
 
   function recount() {
-    disarm();
-    google.script.run.withSuccessHandler(function (n) { S.ready = n; paintSend(); })
+    S.armed = false;
+    paint();
+    google.script.run.withSuccessHandler(function (n) { S.ready = n; paint(); })
       .withFailureHandler(fail).countReady(S.sheetId, el('emailColumn').value);
   }
 
   function runTest() {
-    disarm();
+    S.armed = false;
     setBusy(true);
     setMsg('Sending a test…');
     google.script.run.withSuccessHandler(function (r) {
@@ -648,11 +1024,11 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   }
 
   function runSend() {
-    if (!S.armed) { S.armed = true; paintSend(); return; }
+    if (!S.armed) { S.armed = true; paint(); return; }
     S.armed = false;
     S.totals = { sent: 0, failed: 0, errors: [] };
     setBusy(true);
-    setMsg('Sending… keep this spreadsheet open.');
+    setMsg('Working… keep this spreadsheet open.');
     google.script.run.withSuccessHandler(onBatch).withFailureHandler(fail).sendMerge(config(false));
   }
 
@@ -664,26 +1040,72 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     if (typeof r.quota === 'number') S.quota = r.quota;
 
     if (r.timedOut && r.remaining > 0) {
-      setMsg('Sent ' + t.sent + ' so far, ' + r.remaining + ' to go…');
+      setMsg('Done ' + t.sent + ' so far, ' + r.remaining + ' to go…');
       google.script.run.withSuccessHandler(onBatch).withFailureHandler(fail).sendMerge(config(false));
       return;
     }
 
     var lines = [];
     if (r.note && !t.sent && !t.failed) lines.push(r.note);
+    else if (r.mode === 'draft') lines.push('Created ' + t.sent + ' drafts. Review and send them from the Drafts folder in Gmail.');
     else lines.push('Sent ' + t.sent + ' emails.');
-    if (t.failed) lines.push(t.failed + ' failed (marked ERROR in the sheet; fix them and send again):\\n' + t.errors.join('\\n'));
-    if (r.quotaHit) lines.push('Stopped at Gmail\\'s daily limit with ' + r.remaining + ' left. Send again tomorrow and it will pick up where it stopped.');
+    if (t.failed) lines.push(t.failed + ' failed (marked ERROR in the sheet; fix them and run again):\\n' + t.errors.join('\\n'));
+    if (r.resumeAt) {
+      S.job = { at: r.resumeAt, continuing: true };
+      lines.push('Reached Gmail\\'s daily limit with ' + r.remaining + ' left. The rest will go out by itself around ' + when(r.resumeAt) + '.');
+    } else if (r.quotaHit) {
+      lines.push('Stopped at Gmail\\'s daily limit with ' + r.remaining + ' left. Send again tomorrow and it will pick up where it stopped.');
+    }
     setBusy(false);
-    setMsg(lines.join('\\n\\n'), (t.failed || r.quotaHit) ? 'err' : 'ok');
+    setMsg(lines.join('\\n\\n'), (t.failed || (r.quotaHit && !r.resumeAt)) ? 'err' : 'ok');
     recount();
+  }
+
+  function runSchedule() {
+    S.armed = false;
+    var v = el('when').value;
+    if (!v) { setMsg('Pick a date and time first.', 'err'); return; }
+    var ms = new Date(v).getTime();
+    setBusy(true);
+    setMsg('Scheduling…');
+    google.script.run.withSuccessHandler(function (job) {
+      S.job = job;
+      setBusy(false);
+      setMsg('Scheduled for ' + when(job.at) + '. It uses the draft as it is at that moment, so later edits to the draft are included.', 'ok');
+    }).withFailureHandler(fail).scheduleMerge(config(false), ms);
+  }
+
+  function cancelJob() {
+    setBusy(true);
+    google.script.run.withSuccessHandler(function () {
+      S.job = null;
+      setBusy(false);
+      setMsg('Cancelled. Nothing else will be sent automatically.', 'ok');
+    }).withFailureHandler(fail).cancelSchedule();
+  }
+
+  function saveTracking() {
+    setBusy(true);
+    google.script.run.withSuccessHandler(function (url) {
+      S.trackingUrl = url;
+      el('trackUrl').value = url;
+      setBusy(false);
+      setMsg(url ? 'Open tracking is set up. Tick "Track opens" to use it.' : 'Open tracking turned off.', 'ok');
+    }).withFailureHandler(fail).saveTrackingUrl(el('trackUrl').value);
   }
 
   el('refresh').onclick = load;
   el('test').onclick = runTest;
   el('send').onclick = runSend;
+  el('schedule').onclick = runSchedule;
+  el('cancelJob').onclick = cancelJob;
+  el('trackSave').onclick = saveTracking;
+  el('trackToggle').onclick = function () { show('trackBox', /hidden/.test(el('trackBox').className)); };
   el('emailColumn').onchange = recount;
   el('draft').onchange = disarm;
+  el('optDraft').onchange = disarm;
+  el('optTrack').onchange = disarm;
+  el('optResume').onchange = disarm;
   load();
 </script>
 </body>
