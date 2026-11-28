@@ -85,11 +85,11 @@ const ctx = {
   HtmlService: {},
 };
 vm.createContext(ctx);
-vm.runInContext(src + '\n;this.api = {getSetup, countReady, sendMerge, scheduleMerge, cancelSchedule, saveTrackingUrl, openMergeScheduledRun, doGet, updateTracking, SIDEBAR_HTML};', ctx);
+vm.runInContext(src + '\n;this.api = {getSetup, countReady, sendMerge, scheduleMerge, cancelSchedule, saveTrackingUrl, zetaMergeScheduledRun, doGet, updateTracking, SIDEBAR_HTML};', ctx);
 const api = ctx.api;
 const status = r => sheet.grid[r - 1][5] || '';
 const base = { sheetId: 7, draftId: 'd1', emailColumn: 'Email', senderName: 'Austin', from: '' };
-const reset = (grid, hidden = []) => { sheet = makeSheet(7, grid, hidden); world.outbox = []; world.drafts = []; world.quota = 100; world.triggers = []; delete docProps.m['openmerge.job']; };
+const reset = (grid, hidden = []) => { sheet = makeSheet(7, grid, hidden); world.outbox = []; world.drafts = []; world.quota = 100; world.triggers = []; delete docProps.m['zetamerge.job']; };
 const HDR = ['First Name', 'Email', 'Chapter', 'Amount', 'CC'];
 
 // ---------------------------------------------------------------- 1. core merge
@@ -122,7 +122,7 @@ assert.equal(ann.options.name, 'Austin'); assert.equal(ann.options.replyTo, 'off
 assert.equal(Object.keys(ann.options.inlineImages)[0], 'ii_abc'); assert.equal(ann.options.attachments[0].getName(), 'flyer.pdf');
 assert.equal(bob.to, 'bob@x.com,bob2@x.com'); assert.equal(bob.options.cc, 'boss@x.com');
 assert.ok(/thread:t1/.test(sheet.notes['2:6']));
-assert.deepEqual(world.labels['Open Merge'].threads, ['t1', 't2', 't3'], 'sent threads are labelled');
+assert.deepEqual(world.labels['Zeta Merge'].threads, ['t1', 't2', 't3'], 'sent threads are labelled');
 assert.ok(world.drafts.find(d => d.to.includes('boom')).deleted, 'a failed send cleans up its draft');
 assert.equal(userProps.m.replyTo, 'office@x.com');
 
@@ -180,15 +180,15 @@ reset([HDR, ['Ann', 'ann@x.com', 'K', '$1', ''], ['Bob', 'bob@x.com', 'K', '$2',
 assert.throws(() => api.scheduleMerge(base, Date.now() - 1000), /couple of minutes/);
 const at = Date.now() + 3600e3;
 let job = api.scheduleMerge(base, at);
-assert.equal(job.at, at); assert.equal(world.triggers.length, 1); assert.equal(world.triggers[0].fn, 'openMergeScheduledRun');
+assert.equal(job.at, at); assert.equal(world.triggers.length, 1); assert.equal(world.triggers[0].fn, 'zetaMergeScheduledRun');
 assert.equal(world.outbox.length, 0, 'scheduling sends nothing yet');
 assert.throws(() => api.sendMerge(base), /scheduled merge is waiting/);
 assert.throws(() => api.scheduleMerge(base, at), /already waiting/);
 api.sendMerge({ ...base, test: true }); assert.equal(world.outbox.length, 1, 'tests are still allowed'); world.outbox = [];
 api.cancelSchedule(); assert.equal(world.triggers.length, 0); assert.equal(api.getSetup().job, null);
-api.openMergeScheduledRun(); assert.equal(world.outbox.length, 0, 'a cancelled job never runs');
+api.zetaMergeScheduledRun(); assert.equal(world.outbox.length, 0, 'a cancelled job never runs');
 
-api.scheduleMerge(base, at); api.openMergeScheduledRun();
+api.scheduleMerge(base, at); api.zetaMergeScheduledRun();
 assert.equal(world.outbox.filter(m => !m.direct).length, 3); assert.equal(world.triggers.length, 0); assert.equal(api.getSetup().job, null);
 const report = world.outbox.find(m => m.direct);
 assert.ok(/scheduled merge report/.test(report.subject) && /Sent 3 emails\./.test(report.body));
@@ -203,17 +203,17 @@ world.quota = 1;
 r = api.sendMerge({ ...base, autoResume: true });  // with it: queues the rest
 assert.equal(r.sent, 1); assert.ok(r.resumeAt > Date.now() + 23 * 3600e3); assert.equal(world.triggers.length, 1);
 assert.equal(api.getSetup().job.continuing, true);
-world.quota = 0; api.openMergeScheduledRun();       // next day, still capped: waits another day
+world.quota = 0; api.zetaMergeScheduledRun();       // next day, still capped: waits another day
 assert.equal(world.triggers.length, 1); assert.ok(/continuing in about 24 hours/.test(api.getSetup().lastRun));
-world.quota = 50; api.openMergeScheduledRun();      // limit lifted: finishes
+world.quota = 50; api.zetaMergeScheduledRun();      // limit lifted: finishes
 assert.equal(status(4), 'EMAIL_SENT'); assert.equal(world.triggers.length, 0); assert.equal(api.getSetup().job, null);
 assert.equal(world.outbox.filter(m => !m.direct).length, 3, 'three people, three emails, no duplicates');
 
 // a job that finds the sheet busy retries shortly instead of dying
 reset([HDR, ['Ann', 'ann@x.com', 'K', '$1', '']]);
-api.scheduleMerge(base, at); world.locked = true; api.openMergeScheduledRun(); world.locked = false;
+api.scheduleMerge(base, at); world.locked = true; api.zetaMergeScheduledRun(); world.locked = false;
 assert.equal(world.triggers.length, 1); assert.equal(world.outbox.length, 0);
-api.openMergeScheduledRun(); assert.equal(status(2), 'EMAIL_SENT');
+api.zetaMergeScheduledRun(); assert.equal(status(2), 'EMAIL_SENT');
 
 // ---------------------------------------------------------------- 7. sidebar script parses
 const js = api.SIDEBAR_HTML.match(/<script>([\s\S]*)<\/script>/)[1];
