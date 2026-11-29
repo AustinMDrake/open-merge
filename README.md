@@ -4,9 +4,10 @@ A free, open-source mail merge for Gmail that runs inside Google Sheets.
 Your recipients live in a spreadsheet, your email is an ordinary Gmail draft,
 and one click sends a personalized copy to every row.
 
-> **Status: early.** The merge, scheduling and tracking logic passes an
-> automated test suite that runs against simulated Sheets and Gmail services.
-> Send yourself a test merge before you rely on it for anything important.
+> **Status: early.** Sending, scheduling, drafts mode, and open, reply and
+> bounce tracking were tested end to end on a real Gmail account in November
+> 2026, and the logic is covered by an automated test suite. It has not had
+> wide use yet. Send yourself a test merge before you rely on it.
 
 ## What it does
 
