@@ -31,9 +31,11 @@
  *   - Schedules a merge for later, and can carry on the next day by itself
  *     when Gmail's daily limit is reached.
  *   - Can create drafts for review instead of sending.
+ *   - Sends follow-ups into the same conversation as the earlier email, to
+ *     people who have not replied (or not opened), now or on a schedule.
  *   - Labels every sent thread "Open Merge" in Gmail.
  *   - Updates the status column to RESPONDED or BOUNCED by itself, checking
- *     about once an hour for 10 days after a send. Mail Merge > Check
+ *     every five minutes for 10 days after a send. Mail Merge > Check
  *     replies & bounces does the same check on demand.
  *   - Colors the status column: green for opened and replied, red for
  *     bounced and errors.
@@ -58,9 +60,16 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESUMES = 30;
 const TRACK_HANDLER = 'openMergeAutoTrack';
 const TRACK_DAYS = 10;                    // keep checking a row for replies this long after it was sent
-const TRACK_RUNTIME_MS = 2 * 60 * 1000;   // budget per hourly check; leaves trigger quota for scheduled merges
+const TRACK_EVERY_MIN = 5;                // how often the automatic check runs: 1, 5, 10, 15 or 30
+const TRACK_RUNTIME_MS = 60 * 1000;       // budget per automatic check; leaves trigger quota for scheduled merges
+const OPEN_GRACE_SEC = 60;                // image requests this soon after sending are a mail system, not a reader
 const COLOR_GOOD = '#93c47d';             // EMAIL_OPENED, RESPONDED
 const COLOR_BAD = '#e06666';              // BOUNCED, ERROR
+const FOLLOW_UP = {                       // who a follow-up goes to, by the row's current status
+  noreply: [STATUS.SENT, STATUS.OPENED],
+  noopen: [STATUS.SENT],
+  all: [STATUS.SENT, STATUS.OPENED, STATUS.RESPONDED]
+};
 
 /* ------------------------------------------------------------------ */
 /* Menu                                                                */
@@ -121,6 +130,7 @@ function getSetup() {
     senderName: user.getProperty('senderName') || '',
     replyTo: user.getProperty('replyTo') || '',
     trackingUrl: doc.getProperty(PROP_TRACK_URL) || '',
+    gmailApi: hasGmailApi_(),
     job: describeJob_(),
     lastRun: doc.getProperty(PROP_LAST_RUN) || '',
     quota: MailApp.getRemainingDailyQuota(),
@@ -128,18 +138,23 @@ function getSetup() {
   };
 }
 
-function countReady(sheetId, emailColumn) {
+/** followUp and draftId are only passed when the sidebar is in follow-up mode. */
+function countReady(sheetId, emailColumn, followUp, draftId) {
   const sheet = getSheetById_(sheetId);
   const table = readTable_(sheet);
   const emailIdx = table.headers.indexOf(emailColumn);
   if (emailIdx < 0) return 0;
-  return eligibleRows_(sheet, table, emailIdx, findStatusIdx_(table.headers)).length;
+  return pendingRows_(sheet, table, emailIdx, findStatusIdx_(table.headers),
+    { followUp: followKind_(followUp), draftId: String(draftId || '') }).length;
 }
 
 /**
  * cfg = { sheetId, draftId, emailColumn, senderName, from, replyTo,
- *         mode: 'send' | 'draft', track, autoResume, test }
+ *         mode: 'send' | 'draft', track, autoResume, test,
+ *         followUp: '' | 'noreply' | 'noopen' | 'all' }
  * test: true sends the first pending row's email to yourself and marks nothing.
+ * followUp: send into each row's earlier conversation instead of starting a
+ * new one, to rows that were already emailed (see FOLLOW_UP for who).
  */
 function sendMerge(cfg) {
   const c = cleanConfig_(cfg);
@@ -208,9 +223,16 @@ function cleanConfig_(cfg) {
     mode: cfg.mode === 'draft' ? 'draft' : 'send',
     track: !!cfg.track,
     autoResume: !!cfg.autoResume,
-    test: !!cfg.test
+    test: !!cfg.test,
+    followUp: followKind_(cfg.followUp)
   };
   if (!c.draftId) throw new Error('Pick a Gmail draft to use as the template.');
+  if (c.followUp && c.mode === 'draft') {
+    throw new Error('A follow-up cannot be created as a draft. Untick one of the two options.');
+  }
+  if (c.followUp && !hasGmailApi_()) {
+    throw new Error('Follow-ups need a one-time setup. In the Apps Script editor, click + next to Services, choose Gmail API, and click Add. Then try again.');
+  }
   if (c.replyTo) {
     try { parseRecipients_(c.replyTo); } catch (e) { throw new Error('Reply-to: ' + e.message); }
   }
@@ -219,6 +241,42 @@ function cleanConfig_(cfg) {
     throw new Error('Open tracking is not set up yet. Click "Set up" next to it, or untick it.');
   }
   return c;
+}
+
+function followKind_(v) {
+  return Object.prototype.hasOwnProperty.call(FOLLOW_UP, v) ? v : '';
+}
+
+/** Follow-ups need the Gmail advanced service (editor: Services > + > Gmail API). */
+function hasGmailApi_() {
+  return typeof Gmail !== 'undefined';
+}
+
+/**
+ * Sends an email into an existing Gmail conversation, addressed to `to`.
+ * GmailApp alone cannot do this (live checks, 2026-11-28): a reply to a
+ * message you sent is addressed back to you, and forward() sends the
+ * original's attachments and images along again. So GmailApp builds an
+ * ordinary draft, the two reply headers are added to its raw form, and the
+ * Gmail API sends that into the thread.
+ * ponytail: these sends do not come out of MailApp's daily quota (measured),
+ * but the merge still counts them against it. Stop counting them if the
+ * higher Gmail limit is ever wanted.
+ */
+function sendInThread_(original, threadId, to, subject, plain, options) {
+  const messageId = original.getHeader('Message-ID');
+  const draft = GmailApp.createDraft(to, subject, plain, options);
+  try {
+    // Apps Script hands the raw message back as bytes; the REST API as base64 text.
+    let bytes = Gmail.Users.Drafts.get('me', draft.getId(), { format: 'raw' }).message.raw;
+    if (typeof bytes === 'string') bytes = Utilities.base64DecodeWebSafe(bytes);
+    const head = messageId
+      ? Utilities.newBlob('In-Reply-To: ' + messageId + '\r\nReferences: ' + messageId + '\r\n').getBytes()
+      : [];
+    Gmail.Users.Messages.send({ raw: Utilities.base64EncodeWebSafe(head.concat(bytes)), threadId: threadId }, 'me');
+  } finally {
+    try { draft.deleteDraft(); } catch (ignore) { /* a stray draft is harmless */ }
+  }
 }
 
 function runLocked_(c) {
@@ -247,16 +305,18 @@ function runMerge_(cfg) {
   checkMarkers_(template, table.headers);
 
   let statusIdx = findStatusIdx_(table.headers);
-  if (!test && statusIdx < 0) statusIdx = addStatusColumn_(sheet, table.headers.length);
-  if (!test) colorStatusColumn_(sheet, statusIdx);
+  if (!test && statusIdx < 0 && !cfg.followUp) statusIdx = addStatusColumn_(sheet, table.headers.length);
+  if (!test && statusIdx >= 0) colorStatusColumn_(sheet, statusIdx);
 
-  const todo = eligibleRows_(sheet, table, emailIdx, statusIdx);
+  const todo = pendingRows_(sheet, table, emailIdx, statusIdx, cfg);
   const res = {
-    sent: 0, failed: 0, remaining: 0, errors: [], timedOut: false, quotaHit: false,
-    test: test, mode: cfg.mode
+    sent: 0, failed: 0, skipped: 0, remaining: 0, errors: [], timedOut: false, quotaHit: false,
+    test: test, mode: cfg.mode, followUp: !!cfg.followUp
   };
   if (!todo.length) {
-    res.note = 'Nothing to send: every visible row with an email address already has a status.';
+    res.note = cfg.followUp
+      ? 'Nobody to follow up with: no visible row matches, or they all got this follow-up already.'
+      : 'Nothing to send: every visible row with an email address already has a status.';
     res.quota = MailApp.getRemainingDailyQuota();
     return res;
   }
@@ -290,6 +350,7 @@ function runMerge_(cfg) {
   }
 
   let quota = MailApp.getRemainingDailyQuota();
+  const mine = (cfg.followUp && !test) ? myAddresses_() : [];
 
   for (let i = 0; i < todo.length; i++) {
     const item = todo[i];
@@ -304,11 +365,31 @@ function runMerge_(cfg) {
     keys.forEach(function (k, c) { if (k && !(k in data)) data[k] = item.row[c]; });
 
     const cell = test ? null : sheet.getRange(item.rowNum, statusIdx + 1);
+    const stamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm');
     let draft = null;
     try {
       const to = parseRecipients_(item.to);
       const cc = ccIdx >= 0 ? parseRecipients_(item.row[ccIdx], true) : [];
       const bcc = bccIdx >= 0 ? parseRecipients_(item.row[bccIdx], true) : [];
+
+      // A follow-up goes into the row's earlier conversation. Read that
+      // conversation first: someone who replied or bounced since the last
+      // check gets their status updated instead of a follow-up.
+      let original = null;
+      if (cfg.followUp && !test) {
+        const thread = GmailApp.getThreadById(item.threadId);
+        if (!thread) throw new Error('The earlier email is no longer in your Gmail');
+        const msgs = thread.getMessages();
+        const state = classifyThread_(msgs.map(function (m) { return m.getFrom(); }), mine);
+        if (state === STATUS.BOUNCED || (state === STATUS.RESPONDED && cfg.followUp !== 'all')) {
+          cell.setValue(state);
+          res.skipped++;
+          SpreadsheetApp.flush();
+          continue;
+        }
+        original = msgs[0];
+      }
+
       const needed = test ? 1 : (drafting ? 0 : to.length + cc.length + bcc.length);
       if (needed > quota) {
         res.quotaHit = true;
@@ -343,7 +424,22 @@ function runMerge_(cfg) {
       if (cc.length) options.cc = cc.join(',');
       if (bcc.length) options.bcc = bcc.join(',');
 
-      const stamp = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm');
+      if (original) {
+        // The draft's own subject is not used; the conversation keeps its subject.
+        const reSubject = 'Re: ' + String(original.getSubject() || '').replace(/^\s*(re:\s*)+/i, '');
+        sendInThread_(original, item.threadId, to.join(','), reSubject, plain, options);
+        quota -= needed;
+
+        // The status stays as it is. The fu: line is what stops this draft
+        // from ever going to this row a second time.
+        let note = item.note + '\nFollow-up ' + stamp + ' fu:' + cfg.draftId;
+        if (token) note += '\nid:' + token;
+        cell.setNote(note);
+        res.sent++;
+        SpreadsheetApp.flush();
+        continue;
+      }
+
       draft = GmailApp.createDraft(to.join(','), subject, plain, options);
 
       if (drafting) {
@@ -381,7 +477,12 @@ function runMerge_(cfg) {
         res.remaining = todo.length - i;
         break;
       }
-      cell.setValue(STATUS.ERROR + ': ' + msg);
+      if (cfg.followUp) {
+        // Never ERROR here: that status means "send the original again".
+        try { cell.setNote(item.note + '\nFollow-up failed ' + stamp + ': ' + msg); } catch (ignore) { /* reported below */ }
+      } else {
+        cell.setValue(STATUS.ERROR + ': ' + msg);
+      }
       res.failed++;
       if (res.errors.length < 5) res.errors.push('Row ' + item.rowNum + ': ' + msg);
     }
@@ -457,7 +558,7 @@ function openMergeScheduledRun() {
 
   job.sent = (job.sent || 0) + res.sent;
   job.failed = (job.failed || 0) + res.failed;
-  const progressed = res.sent + res.failed > 0;
+  const progressed = res.sent + res.failed + res.skipped > 0;
 
   if (res.timedOut && res.remaining > 0 && progressed) {
     queueJob_(job.cfg, Date.now() + 60 * 1000, job);
@@ -474,8 +575,10 @@ function openMergeScheduledRun() {
   doc.deleteProperty(PROP_JOB);
   let text = job.cfg.mode === 'draft'
     ? 'Created ' + job.sent + ' drafts.'
-    : 'Sent ' + job.sent + ' emails.';
-  if (job.failed) text += ' ' + job.failed + ' rows failed and are marked ERROR in the sheet.';
+    : 'Sent ' + job.sent + (job.cfg.followUp ? ' follow-ups.' : ' emails.');
+  if (job.failed) text += ' ' + job.failed + (job.cfg.followUp
+    ? ' follow-ups failed; the reason is in the note on each of those status cells.'
+    : ' rows failed and are marked ERROR in the sheet.');
   if (res.remaining > 0) text += ' Stopped with ' + res.remaining + ' rows left' +
     (res.quotaHit ? ' at the daily sending limit.' : '.');
   if (res.note && !job.sent && !job.failed) text = res.note;
@@ -509,8 +612,9 @@ function newToken_() {
   return Utilities.getUuid().replace(/-/g, '').slice(0, 16).toLowerCase();
 }
 
+/** t is the send time in seconds, so doGet can tell a delivery-time fetch from a later open. */
 function trackingPixel_(url, sheetId, token) {
-  return '<img src="' + url + '?e=' + token + '&amp;s=' + sheetId +
+  return '<img src="' + url + '?e=' + token + '&amp;s=' + sheetId + '&amp;t=' + Math.floor(Date.now() / 1000) +
     '" width="1" height="1" alt="" style="width:1px;height:1px;border:0;opacity:0">';
 }
 
@@ -526,6 +630,12 @@ function doGet(e) {
 function recordOpen_(params) {
   const token = String(params.e || '');
   if (!/^[a-f0-9]{16}$/.test(token)) return false;
+  // Some mail systems fetch every image the moment a message is delivered
+  // (seen live 2026-11-28: rows turned EMAIL_OPENED with the inbox closed).
+  // The script cannot see who is asking, only when. Emails sent before this
+  // check existed carry no t and count as before.
+  const sentAt = Number(params.t);
+  if (sentAt > 0 && Date.now() / 1000 - sentAt < OPEN_GRACE_SEC) return false;
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   if (!ss) return false;
   const sheetId = Number(params.s);
@@ -579,41 +689,67 @@ function updateTracking() {
 }
 
 /**
- * Hourly time trigger: the same check, by itself, on every sheet with a status
- * column, for rows sent in the last TRACK_DAYS days. Removes its own trigger
- * once no row is left to watch; the next real send creates it again.
+ * Time trigger, every TRACK_EVERY_MIN minutes: the same check, by itself, on
+ * every sheet with a status column, for rows sent in the last TRACK_DAYS
+ * days. Removes its own trigger once no row is left to watch; the next real
+ * send creates it again.
  */
 function openMergeAutoTrack() {
   try {
     const deadline = Date.now() + TRACK_RUNTIME_MS;
+    const recent = recentIncoming_();
     let keep = false;
     SpreadsheetApp.getActive().getSheets().forEach(function (sheet) {
       try {
-        const res = checkReplies_(sheet, deadline, TRACK_DAYS * DAY_MS);
+        const res = checkReplies_(sheet, deadline, TRACK_DAYS * DAY_MS, recent);
         if (res && (res.pending || res.stoppedEarly)) keep = true;
       } catch (e) { keep = true; }   // one bad sheet must not stop the others
     });
     if (!keep) triggersFor_(TRACK_HANDLER).forEach(function (t) { ScriptApp.deleteTrigger(t); });
-  } catch (ignore) { /* nobody is watching; the next hour tries again */ }
+  } catch (ignore) { /* nobody is watching; the next run tries again */ }
 }
 
-/** Called after a real send. Never throws: the emails are already out. */
+/**
+ * Called after a real send. Never throws: the emails are already out.
+ * Replaces any trigger left by an older copy of this script, which may have
+ * been on a slower schedule (a trigger's schedule cannot be read back).
+ */
 function ensureAutoTrack_() {
   try {
-    if (!triggersFor_(TRACK_HANDLER).length) {
-      ScriptApp.newTrigger(TRACK_HANDLER).timeBased().everyHours(1).create();
-    }
+    triggersFor_(TRACK_HANDLER).forEach(function (t) { ScriptApp.deleteTrigger(t); });
+    ScriptApp.newTrigger(TRACK_HANDLER).timeBased().everyMinutes(TRACK_EVERY_MIN).create();
   } catch (ignore) { /* the menu item still works by hand */ }
+}
+
+/**
+ * Ids of the Gmail threads that got a message from someone else lately.
+ * Running every few minutes is only affordable because of this: one search,
+ * instead of opening the thread behind every sent row. Only these threads
+ * can hold a new reply or bounce.
+ */
+function recentIncoming_() {
+  const ids = {};
+  const query = '-from:me newer_than:' + (TRACK_DAYS + 1) + 'd';
+  // ponytail: newest 2,000 conversations at most. A busier mailbox than that
+  // still gets its newest mail checked every run; raise the cap if it matters.
+  for (let start = 0; start < 2000; start += 500) {
+    const page = GmailApp.search(query, start, 500);
+    page.forEach(function (t) { ids[t.getId()] = true; });
+    if (page.length < 500) break;
+  }
+  return ids;
 }
 
 /**
  * Reads the Gmail thread behind each EMAIL_SENT / EMAIL_OPENED row and upgrades
  * the row to RESPONDED or BOUNCED. No UI, so a trigger can call it.
  * maxAgeMs: only look at rows sent within this long (0 = every row).
+ * recent: optional { threadId: true } from recentIncoming_; rows whose thread
+ * is not in it are left for a later run without being opened.
  * Returns null when the sheet has no status column, otherwise
  * { checked, responded, bounced, pending, stoppedEarly }.
  */
-function checkReplies_(sheet, deadline, maxAgeMs) {
+function checkReplies_(sheet, deadline, maxAgeMs, recent) {
   if (sheet.getLastRow() < 2 || sheet.getLastColumn() < 1) return null;
   const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0]
     .map(function (h) { return String(h).trim(); });
@@ -621,10 +757,7 @@ function checkReplies_(sheet, deadline, maxAgeMs) {
   if (statusIdx < 0) return null;
   colorStatusColumn_(sheet, statusIdx);
 
-  let mine = [Session.getEffectiveUser().getEmail()];
-  try { mine = mine.concat(GmailApp.getAliases()); } catch (e) { /* no aliases */ }
-  mine = mine.map(function (a) { return a.toLowerCase(); });
-
+  const mine = myAddresses_();
   const n = sheet.getLastRow() - 1;
   const range = sheet.getRange(2, statusIdx + 1, n, 1);
   const values = range.getValues();
@@ -643,6 +776,7 @@ function checkReplies_(sheet, deadline, maxAgeMs) {
     const m = /thread:(\S+)/.exec(note);
     if (!m) continue;
     if (maxAgeMs && !sentWithin_(note, maxAgeMs)) continue;
+    if (recent && !recent[m[1]]) { out.pending++; continue; }
     if (Date.now() > deadline) { out.stoppedEarly = true; break; }
 
     let state = null;
@@ -671,10 +805,25 @@ function checkReplies_(sheet, deadline, maxAgeMs) {
   return out;
 }
 
-/** note: a status cell's note, which starts "Sent 2026-11-28 15:30". */
+/**
+ * note: a status cell's note, with a "Sent 2026-11-28 15:30" line and maybe
+ * "Follow-up 2026-12-02 09:00 ..." lines. The newest one counts, so a
+ * follow-up restarts the watch for replies.
+ */
 function sentWithin_(note, maxAgeMs) {
-  const m = /Sent (\d{4})-(\d\d)-(\d\d)/.exec(note);
-  return !!m && Date.now() - new Date(+m[1], m[2] - 1, +m[3]).getTime() <= maxAgeMs;
+  let latest = 0;
+  note.replace(/(?:Sent|Follow-up) (\d{4})-(\d\d)-(\d\d)/g, function (whole, y, m, d) {
+    latest = Math.max(latest, new Date(+y, m - 1, +d).getTime());
+    return whole;
+  });
+  return latest > 0 && Date.now() - latest <= maxAgeMs;
+}
+
+/** My address and my "Send mail as" addresses, lowercase. */
+function myAddresses_() {
+  let mine = [Session.getEffectiveUser().getEmail()];
+  try { mine = mine.concat(GmailApp.getAliases()); } catch (e) { /* no aliases */ }
+  return mine.map(function (a) { return a.toLowerCase(); });
 }
 
 /** senders: the From line of every message in a thread. mine: my addresses, lowercase. */
@@ -782,6 +931,37 @@ function eligibleRows_(sheet, table, emailIdx, statusIdx) {
     out.push({ rowNum: rowNum, row: row, to: to });
   });
   return out;
+}
+
+/**
+ * Rows for a follow-up: already emailed (the status note has a thread id),
+ * in one of the statuses this kind of follow-up goes to, not hidden, and not
+ * yet sent this particular draft.
+ */
+function followUpRows_(sheet, table, emailIdx, statusIdx, cfg) {
+  if (statusIdx < 0 || !table.rows.length) return [];
+  const want = FOLLOW_UP[cfg.followUp];
+  const notes = sheet.getRange(2, statusIdx + 1, table.rows.length, 1).getNotes();
+  const done = ' fu:' + cfg.draftId;
+  const out = [];
+  table.rows.forEach(function (row, i) {
+    const rowNum = i + 2;
+    const to = String(row[emailIdx] || '').trim();
+    const note = String(notes[i][0] || '');
+    const m = /thread:(\S+)/.exec(note);
+    if (!to || !m) return;
+    if (want.indexOf(String(row[statusIdx] || '').trim()) < 0) return;
+    if (note.split('\n').some(function (line) { return line.slice(-done.length) === done; })) return;
+    if (sheet.isRowHiddenByFilter(rowNum) || sheet.isRowHiddenByUser(rowNum)) return;
+    out.push({ rowNum: rowNum, row: row, to: to, threadId: m[1], note: note });
+  });
+  return out;
+}
+
+function pendingRows_(sheet, table, emailIdx, statusIdx, cfg) {
+  return cfg.followUp
+    ? followUpRows_(sheet, table, emailIdx, statusIdx, cfg)
+    : eligibleRows_(sheet, table, emailIdx, statusIdx);
 }
 
 function parseRecipients_(cell, optional) {
@@ -961,6 +1141,17 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   <h3>Options</h3>
   <label class="check"><input type="checkbox" id="optDraft"><span>Create drafts for me to review, instead of sending</span></label>
   <label class="check"><input type="checkbox" id="optResume"><span>If I reach Gmail's daily limit, send the rest tomorrow automatically</span></label>
+  <label class="check"><input type="checkbox" id="optFollow"><span>Send as a follow-up, in the same conversation as my earlier email</span></label>
+  <div id="followBox" class="box hidden">
+    <div id="followSetup" class="hint hidden" style="color:#b3261e;margin:0 0 8px">One-time setup needed. In the Apps Script editor, click <b>+</b> next to <b>Services</b>, choose <b>Gmail API</b>, and click <b>Add</b>. Then press the refresh arrow above.</div>
+    <label class="field" for="followWho" style="margin-top:0">Who gets the follow-up</label>
+    <select id="followWho">
+      <option value="noreply">People who have not replied</option>
+      <option value="noopen">People who have not opened it (needs open tracking)</option>
+      <option value="all">Everyone I emailed, except bounces</option>
+    </select>
+    <div class="hint">The draft above is the message. Its subject is not used: a follow-up keeps the earlier subject so it stays in the same conversation. Replies and bounces are checked again just before each one goes out. To send it by itself in a few days, use Schedule below.</div>
+  </div>
   <label class="check"><input type="checkbox" id="optTrack" disabled><span>Track opens <button class="link" id="trackToggle" type="button">Set up</button></span></label>
   <div id="trackBox" class="box hidden">
     One-time setup. In the Apps Script editor: <b>Deploy &gt; New deployment &gt; Web app</b>. Set <b>Execute as</b> to <i>Me</i> and <b>Who has access</b> to <i>Anyone</i>. Deploy, copy the web app URL, and paste it here.
@@ -992,12 +1183,13 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   <div id="msg"></div>
 
 <script>
-  var S = { sheetId: null, busy: false, armed: false, ready: 0, quota: 0, totals: null, job: null, trackingUrl: '' };
+  var S = { sheetId: null, busy: false, armed: false, ready: 0, quota: 0, totals: null, job: null, trackingUrl: '', gmailApi: true };
 
   function el(id) { return document.getElementById(id); }
   function show(id, on) { el(id).className = el(id).className.replace(/ ?hidden/g, '') + (on ? '' : ' hidden'); }
   function when(ms) { return new Date(ms).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); }
   function drafting() { return el('optDraft').checked; }
+  function follow() { return el('optFollow').checked ? el('followWho').value : ''; }
 
   function setMsg(text, kind) {
     var m = el('msg');
@@ -1016,7 +1208,8 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   function paint() {
     var d = drafting();
     var n = d ? S.ready : Math.min(S.ready, S.quota);
-    var noun = d ? 'drafts' : 'emails';
+    var f = follow();
+    var noun = d ? 'drafts' : (f ? 'follow-ups' : 'emails');
     var blocked = S.busy || !el('draft').value || !!S.job;
 
     var b = el('send');
@@ -1030,12 +1223,16 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
 
     el('optTrack').disabled = d || !S.trackingUrl;
     el('optResume').disabled = d;
+    el('optFollow').disabled = d;
+    el('optDraft').disabled = !!f;
+    show('followBox', !!f);
+    show('followSetup', !S.gmailApi);
     if (d) { el('optTrack').checked = false; el('optResume').checked = false; }
     if (!S.trackingUrl) el('optTrack').checked = false;
     el('trackToggle').textContent = S.trackingUrl ? 'Change setup' : 'Set up';
 
     el('ready').textContent = S.ready;
-    el('readyWord').textContent = d ? 'drafts ready to create' : 'emails ready to send';
+    el('readyWord').textContent = d ? 'drafts ready to create' : (f ? 'follow-ups ready to send' : 'emails ready to send');
     el('quota').textContent = S.quota;
 
     show('job', !!S.job);
@@ -1074,6 +1271,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     S.quota = d.quota;
     S.job = d.job;
     S.trackingUrl = d.trackingUrl;
+    S.gmailApi = d.gmailApi;
     el('sheetName').textContent = d.sheetName;
     el('lastRun').textContent = d.lastRun ? 'Last scheduled run. ' + d.lastRun : '';
     var keepDraft = el('draft').value;
@@ -1087,6 +1285,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
       fillSelect(el('from'), [d.me].concat(d.aliases).map(function (a) { return { value: a, label: a }; }), d.me);
     }
     setBusy(false);
+    if (follow()) recount();
     if (!d.drafts.length) {
       setMsg('No drafts found. Write your email as a draft in Gmail, then press the refresh arrow.', 'err');
     } else if (!d.columns.length) {
@@ -1107,6 +1306,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
       mode: drafting() ? 'draft' : 'send',
       track: el('optTrack').checked,
       autoResume: el('optResume').checked,
+      followUp: follow(),
       test: test
     };
   }
@@ -1115,7 +1315,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     S.armed = false;
     paint();
     google.script.run.withSuccessHandler(function (n) { S.ready = n; paint(); })
-      .withFailureHandler(fail).countReady(S.sheetId, el('emailColumn').value);
+      .withFailureHandler(fail).countReady(S.sheetId, el('emailColumn').value, follow(), el('draft').value);
   }
 
   function runTest() {
@@ -1132,7 +1332,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   function runSend() {
     if (!S.armed) { S.armed = true; paint(); return; }
     S.armed = false;
-    S.totals = { sent: 0, failed: 0, errors: [] };
+    S.totals = { sent: 0, failed: 0, skipped: 0, errors: [] };
     setBusy(true);
     setMsg('Working… keep this spreadsheet open.');
     google.script.run.withSuccessHandler(onBatch).withFailureHandler(fail).sendMerge(config(false));
@@ -1142,6 +1342,7 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     var t = S.totals;
     t.sent += r.sent;
     t.failed += r.failed;
+    t.skipped += r.skipped || 0;
     t.errors = t.errors.concat(r.errors || []).slice(0, 5);
     if (typeof r.quota === 'number') S.quota = r.quota;
 
@@ -1154,8 +1355,10 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
     var lines = [];
     if (r.note && !t.sent && !t.failed) lines.push(r.note);
     else if (r.mode === 'draft') lines.push('Created ' + t.sent + ' drafts. Review and send them from the Drafts folder in Gmail.');
+    else if (r.followUp) lines.push('Sent ' + t.sent + ' follow-ups.' + (t.skipped ? ' Skipped ' + t.skipped + ' who had replied or bounced since the last check.' : ''));
     else lines.push('Sent ' + t.sent + ' emails.');
-    if (t.failed) lines.push(t.failed + ' failed (marked ERROR in the sheet; fix them and run again):\\n' + t.errors.join('\\n'));
+    if (t.failed && r.followUp) lines.push(t.failed + ' follow-ups failed (run it again to retry them):\\n' + t.errors.join('\\n'));
+    else if (t.failed) lines.push(t.failed + ' failed (marked ERROR in the sheet; fix them and run again):\\n' + t.errors.join('\\n'));
     if (r.resumeAt) {
       S.job = { at: r.resumeAt, continuing: true };
       lines.push('Reached Gmail\\'s daily limit with ' + r.remaining + ' left. The rest will go out by itself around ' + when(r.resumeAt) + '.');
@@ -1208,8 +1411,10 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   el('trackSave').onclick = saveTracking;
   el('trackToggle').onclick = function () { show('trackBox', /hidden/.test(el('trackBox').className)); };
   el('emailColumn').onchange = recount;
-  el('draft').onchange = disarm;
+  el('draft').onchange = function () { if (follow()) recount(); else disarm(); };
   el('optDraft').onchange = disarm;
+  el('optFollow').onchange = recount;
+  el('followWho').onchange = recount;
   el('optTrack').onchange = disarm;
   el('optResume').onchange = disarm;
   load();

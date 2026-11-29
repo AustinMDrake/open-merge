@@ -21,6 +21,8 @@ and one click sends a personalized copy to every row.
   tick that option.
 - **Drafts mode**: creates a draft per recipient for you to review, instead of
   sending.
+- **Follow-ups**: sends a second email into the same conversation as the
+  first, only to people who have not replied (or not opened).
 - Writes `EMAIL_SENT` in a **Merge status** column and never emails a row
   that already has a status, so running it twice is safe.
 - Tracks **replies and bounces** by itself, and optionally **opens**, and
@@ -54,6 +56,37 @@ and one click sends a personalized copy to every row.
 A scheduled merge reads the draft at the moment it runs, so keep the draft
 until then. One merge can be scheduled per spreadsheet at a time.
 
+## Follow up
+
+A follow-up is a second email that arrives as part of the earlier
+conversation, the way a reply would, instead of as a new email.
+
+One-time setup per spreadsheet: in the Apps Script editor, click **+** next to
+**Services**, choose **Gmail API**, and click **Add**. Gmail's basic script
+tools cannot address a reply in your own conversation to the other person, so
+follow-ups go through the Gmail API. It runs inside your Google account like
+everything else here.
+
+1. Write the follow-up as a new Gmail draft. Its subject is not used; the
+   conversation keeps the original subject.
+2. In the sidebar, pick that draft and tick **Send as a follow-up**.
+3. Choose who gets it: people who have not replied, people who have not
+   opened it, or everyone you emailed except bounces.
+4. Send it now, or **Schedule** it for a few days out.
+
+Good to know:
+
+- Each row's conversation is read again just before its follow-up goes out.
+  Anyone who has replied or bounced in the meantime is marked `RESPONDED` or
+  `BOUNCED` and skipped.
+- A row never gets the same follow-up draft twice, so running it again is
+  safe. A second follow-up is a different draft.
+- The status stays as it was. The follow-up is recorded in the note on the
+  status cell (hover over it).
+- Filtered-out rows are skipped, as with any merge.
+- A follow-up counts toward Gmail's daily limit like any other email, and it
+  cannot be combined with drafts mode.
+
 ## Status values
 
 | Status | Meaning |
@@ -66,7 +99,7 @@ until then. One merge can be scheduled per spreadsheet at a time.
 | `ERROR: …` | This row failed. It is retried on the next run. |
 
 `RESPONDED` and `BOUNCED` appear by themselves. After a send, the script
-checks your sent threads about once an hour, with the spreadsheet closed, for
+checks for replies and bounces every five minutes, with the spreadsheet closed, for
 10 days, then stops. **Mail Merge > Check replies & bounces** runs the same
 check right away, on every row regardless of age.
 
@@ -91,6 +124,9 @@ Read this before you trust the numbers:
 
 - Opens are approximate. Some mail programs block images, so real opens are
   missed. Others load images automatically, so some opens are false.
+- Image requests in the first minute after sending are ignored, because some
+  mail systems fetch every image the moment a message is delivered. A real
+  open that fast is only counted if the person opens the email again later.
 - Looking at your own sent copy counts as an open.
 - The web app URL is public. All it can do is mark a row as opened when it is
   given that row's random ID.
@@ -114,8 +150,8 @@ Nothing is sent to any other service. It asks for:
 - **Gmail**, to read your draft, send the merged emails, label them, and look
   at the resulting threads for replies and bounces.
 - **The current spreadsheet only**, to read recipients and write statuses.
-- **Triggers**, so a scheduled merge and the hourly reply check can run while
-  you are away. To stop the hourly check early, delete `openMergeAutoTrack`
+- **Triggers**, so a scheduled merge and the automatic reply check can run while
+  you are away. To stop the automatic check early, delete `openMergeAutoTrack`
   under **Triggers** in the Apps Script editor.
 
 ## For Google Workspace admins
@@ -137,7 +173,8 @@ node test/run.js
 ```
 
 Runs the merge, scheduling, daily-limit, drafts, open-tracking,
-reply-tracking and automatic-tracking logic against mocked services.
+reply-tracking, automatic-tracking and follow-up logic against mocked
+services.
 
 ## License
 
