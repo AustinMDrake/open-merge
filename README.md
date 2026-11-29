@@ -23,7 +23,8 @@ and one click sends a personalized copy to every row.
   sending.
 - Writes `EMAIL_SENT` in a **Merge status** column and never emails a row
   that already has a status, so running it twice is safe.
-- Tracks **replies and bounces**, and optionally **opens**.
+- Tracks **replies and bounces** by itself, and optionally **opens**, and
+  colors the status column so replies and bounces stand out.
 - Labels every sent thread `Open Merge` in Gmail.
 - Skips rows hidden by a filter, so a filter is how you pick a segment.
 - Uses columns named `CC` and `BCC` if they exist, and an optional reply-to
@@ -64,7 +65,15 @@ until then. One merge can be scheduled per spreadsheet at a time.
 | `DRAFT_CREATED` | Drafts mode made a draft for this row. |
 | `ERROR: …` | This row failed. It is retried on the next run. |
 
-**Mail Merge > Check replies & bounces** updates `RESPONDED` and `BOUNCED`.
+`RESPONDED` and `BOUNCED` appear by themselves. After a send, the script
+checks your sent threads about once an hour, with the spreadsheet closed, for
+10 days, then stops. **Mail Merge > Check replies & bounces** runs the same
+check right away, on every row regardless of age.
+
+Opened and replied rows are filled green, bounced and failed rows red. The
+colors are ordinary conditional formatting on the status column, so you can
+change or remove them under **Format > Conditional formatting**.
+
 To send to a row again, clear its Merge status cell.
 
 ## Open tracking (optional)
@@ -105,7 +114,9 @@ Nothing is sent to any other service. It asks for:
 - **Gmail**, to read your draft, send the merged emails, label them, and look
   at the resulting threads for replies and bounces.
 - **The current spreadsheet only**, to read recipients and write statuses.
-- **Triggers**, so a scheduled merge can run while you are away.
+- **Triggers**, so a scheduled merge and the hourly reply check can run while
+  you are away. To stop the hourly check early, delete `openMergeAutoTrack`
+  under **Triggers** in the Apps Script editor.
 
 ## For Google Workspace admins
 
@@ -125,8 +136,8 @@ centrally published add-on; everything else is expected to carry over.
 node test/run.js
 ```
 
-Runs the merge, scheduling, daily-limit, drafts, open-tracking and
-reply-tracking logic against mocked services.
+Runs the merge, scheduling, daily-limit, drafts, open-tracking,
+reply-tracking and automatic-tracking logic against mocked services.
 
 ## License
 

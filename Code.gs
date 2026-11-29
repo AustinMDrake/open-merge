@@ -32,8 +32,11 @@
  *     when Gmail's daily limit is reached.
  *   - Can create drafts for review instead of sending.
  *   - Labels every sent thread "Open Merge" in Gmail.
- *   - Mail Merge > Check replies & bounces updates the status column to
- *     RESPONDED or BOUNCED.
+ *   - Updates the status column to RESPONDED or BOUNCED by itself, checking
+ *     about once an hour for 10 days after a send. Mail Merge > Check
+ *     replies & bounces does the same check on demand.
+ *   - Colors the status column: green for opened and replied, red for
+ *     bounced and errors.
  *   - Optional open tracking (EMAIL_OPENED). Needs a one-time web app
  *     deployment; see the README. Open tracking is approximate by nature.
  */
@@ -53,6 +56,11 @@ const PROP_LAST_RUN = 'openmerge.lastRun';
 const PROP_TRACK_URL = 'openmerge.trackingUrl';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const MAX_RESUMES = 30;
+const TRACK_HANDLER = 'openMergeAutoTrack';
+const TRACK_DAYS = 10;                    // keep checking a row for replies this long after it was sent
+const TRACK_RUNTIME_MS = 2 * 60 * 1000;   // budget per hourly check; leaves trigger quota for scheduled merges
+const COLOR_GOOD = '#93c47d';             // EMAIL_OPENED, RESPONDED
+const COLOR_BAD = '#e06666';              // BOUNCED, ERROR
 
 /* ------------------------------------------------------------------ */
 /* Menu                                                                */
@@ -240,6 +248,7 @@ function runMerge_(cfg) {
 
   let statusIdx = findStatusIdx_(table.headers);
   if (!test && statusIdx < 0) statusIdx = addStatusColumn_(sheet, table.headers.length);
+  if (!test) colorStatusColumn_(sheet, statusIdx);
 
   const todo = eligibleRows_(sheet, table, emailIdx, statusIdx);
   const res = {
@@ -379,6 +388,7 @@ function runMerge_(cfg) {
     if (!test) SpreadsheetApp.flush();   // save progress row by row
   }
 
+  if (res.sent && !test && !drafting) ensureAutoTrack_();
   res.quota = MailApp.getRemainingDailyQuota();
   return res;
 }
@@ -398,10 +408,13 @@ function describeJob_() {
   }
 }
 
+/** This user's triggers for one handler. Each handler only ever deletes its own. */
+function triggersFor_(handler) {
+  return ScriptApp.getProjectTriggers().filter(function (t) { return t.getHandlerFunction() === handler; });
+}
+
 function deleteJobTriggers_() {
-  ScriptApp.getProjectTriggers().forEach(function (t) {
-    if (t.getHandlerFunction() === TRIGGER_HANDLER) ScriptApp.deleteTrigger(t);
-  });
+  triggersFor_(TRIGGER_HANDLER).forEach(function (t) { ScriptApp.deleteTrigger(t); });
 }
 
 function queueJob_(cfg, atMs, carry) {
@@ -550,50 +563,118 @@ function recordOpen_(params) {
 /* Replies and bounces                                                 */
 /* ------------------------------------------------------------------ */
 
+/** Menu item: check every sent row on this sheet right now. */
 function updateTracking() {
   const ui = SpreadsheetApp.getUi();
-  const sheet = SpreadsheetApp.getActiveSheet();
-  const table = readTable_(sheet);
-  const statusIdx = findStatusIdx_(table.headers);
-  if (statusIdx < 0 || !table.rows.length) {
+  const res = checkReplies_(SpreadsheetApp.getActiveSheet(), Date.now() + MAX_RUNTIME_MS, 0);
+  if (!res) {
     ui.alert('No "' + STATUS_HEADER + '" column on this sheet yet. Send a merge first.');
     return;
   }
+  ui.alert(
+    'Checked ' + res.checked + ' sent emails.\n' +
+    res.responded + ' new replies, ' + res.bounced + ' new bounces.' +
+    (res.stoppedEarly ? '\n\nRan out of time. Run it again to check the rest.' : '')
+  );
+}
 
-  const started = Date.now();
+/**
+ * Hourly time trigger: the same check, by itself, on every sheet with a status
+ * column, for rows sent in the last TRACK_DAYS days. Removes its own trigger
+ * once no row is left to watch; the next real send creates it again.
+ */
+function openMergeAutoTrack() {
+  try {
+    const deadline = Date.now() + TRACK_RUNTIME_MS;
+    let keep = false;
+    SpreadsheetApp.getActive().getSheets().forEach(function (sheet) {
+      try {
+        const res = checkReplies_(sheet, deadline, TRACK_DAYS * DAY_MS);
+        if (res && (res.pending || res.stoppedEarly)) keep = true;
+      } catch (e) { keep = true; }   // one bad sheet must not stop the others
+    });
+    if (!keep) triggersFor_(TRACK_HANDLER).forEach(function (t) { ScriptApp.deleteTrigger(t); });
+  } catch (ignore) { /* nobody is watching; the next hour tries again */ }
+}
+
+/** Called after a real send. Never throws: the emails are already out. */
+function ensureAutoTrack_() {
+  try {
+    if (!triggersFor_(TRACK_HANDLER).length) {
+      ScriptApp.newTrigger(TRACK_HANDLER).timeBased().everyHours(1).create();
+    }
+  } catch (ignore) { /* the menu item still works by hand */ }
+}
+
+/**
+ * Reads the Gmail thread behind each EMAIL_SENT / EMAIL_OPENED row and upgrades
+ * the row to RESPONDED or BOUNCED. No UI, so a trigger can call it.
+ * maxAgeMs: only look at rows sent within this long (0 = every row).
+ * Returns null when the sheet has no status column, otherwise
+ * { checked, responded, bounced, pending, stoppedEarly }.
+ */
+function checkReplies_(sheet, deadline, maxAgeMs) {
+  if (sheet.getLastRow() < 2 || sheet.getLastColumn() < 1) return null;
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getDisplayValues()[0]
+    .map(function (h) { return String(h).trim(); });
+  const statusIdx = findStatusIdx_(headers);
+  if (statusIdx < 0) return null;
+  colorStatusColumn_(sheet, statusIdx);
+
   let mine = [Session.getEffectiveUser().getEmail()];
   try { mine = mine.concat(GmailApp.getAliases()); } catch (e) { /* no aliases */ }
   mine = mine.map(function (a) { return a.toLowerCase(); });
 
-  const range = sheet.getRange(2, statusIdx + 1, table.rows.length, 1);
+  const n = sheet.getLastRow() - 1;
+  const range = sheet.getRange(2, statusIdx + 1, n, 1);
   const values = range.getValues();
   const notes = range.getNotes();
-  let responded = 0, bounced = 0, checked = 0, stoppedEarly = false;
+  const lock = LockService.getScriptLock();
+  const out = { checked: 0, responded: 0, bounced: 0, pending: 0, stoppedEarly: false };
 
-  for (let r = 0; r < values.length; r++) {
+  // ponytail: a random starting row instead of a saved cursor. A sheet too big
+  // to finish in one run still gets every row checked over a few runs.
+  const start = Math.floor(Math.random() * n);
+  for (let k = 0; k < n; k++) {
+    const r = (start + k) % n;
     const current = String(values[r][0]).trim();
     if (current !== STATUS.SENT && current !== STATUS.OPENED) continue;
-    const m = /thread:(\S+)/.exec(notes[r][0] || '');
+    const note = String(notes[r][0] || '');
+    const m = /thread:(\S+)/.exec(note);
     if (!m) continue;
-    if (Date.now() - started > MAX_RUNTIME_MS) { stoppedEarly = true; break; }
+    if (maxAgeMs && !sentWithin_(note, maxAgeMs)) continue;
+    if (Date.now() > deadline) { out.stoppedEarly = true; break; }
 
-    let thread = null;
-    try { thread = GmailApp.getThreadById(m[1]); } catch (e) { thread = null; }
-    if (!thread) continue;
-    checked++;
+    let state = null;
+    try {
+      // Null or a throw means the thread is not in this mailbox (another
+      // person sent that row, or it was deleted).
+      const thread = GmailApp.getThreadById(m[1]);
+      if (thread) {
+        out.checked++;
+        state = classifyThread_(thread.getMessages().map(function (msg) { return msg.getFrom(); }), mine);
+      }
+    } catch (e) { state = null; }
+    if (!state) { out.pending++; continue; }
 
-    const state = classifyThread_(thread.getMessages().map(function (msg) { return msg.getFrom(); }), mine);
-    if (state) {
+    // Same lock as recordOpen_, so a tracking-pixel hit landing at this moment
+    // cannot write EMAIL_OPENED over the top of this.
+    if (!lock.tryLock(10000)) { out.pending++; continue; }
+    try {
       sheet.getRange(r + 2, statusIdx + 1).setValue(state);
-      if (state === STATUS.BOUNCED) bounced++; else responded++;
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
     }
+    if (state === STATUS.BOUNCED) out.bounced++; else out.responded++;
   }
+  return out;
+}
 
-  ui.alert(
-    'Checked ' + checked + ' sent emails.\n' +
-    responded + ' new replies, ' + bounced + ' new bounces.' +
-    (stoppedEarly ? '\n\nRan out of time. Run it again to check the rest.' : '')
-  );
+/** note: a status cell's note, which starts "Sent 2026-11-28 15:30". */
+function sentWithin_(note, maxAgeMs) {
+  const m = /Sent (\d{4})-(\d\d)-(\d\d)/.exec(note);
+  return !!m && Date.now() - new Date(+m[1], m[2] - 1, +m[3]).getTime() <= maxAgeMs;
 }
 
 /** senders: the From line of every message in a thread. mine: my addresses, lowercase. */
@@ -650,6 +731,31 @@ function addStatusColumn_(sheet, headerCount) {
   if (sheet.getMaxColumns() < col) sheet.insertColumnAfter(sheet.getMaxColumns());
   sheet.getRange(1, col).setValue(STATUS_HEADER).setFontWeight('bold');
   return col - 1;
+}
+
+/**
+ * Fills the status cells the way YAMM does: green for EMAIL_OPENED and
+ * RESPONDED, red for BOUNCED and ERROR, nothing for EMAIL_SENT.
+ * ponytail: conditional formatting, not setBackground on every write. The
+ * color follows the text whoever writes it, and costs nothing per row.
+ * Leaves the column alone if it already has a rule of its own.
+ */
+function colorStatusColumn_(sheet, statusIdx) {
+  try {
+    const col = statusIdx + 1;
+    const rules = sheet.getConditionalFormatRules();
+    const has = rules.some(function (rule) {
+      return rule.getRanges().some(function (g) { return g.getColumn() === col && g.getNumColumns() === 1; });
+    });
+    if (has) return;
+    const range = sheet.getRange(2, col, sheet.getMaxRows() - 1, 1);
+    [[STATUS.OPENED, COLOR_GOOD], [STATUS.RESPONDED, COLOR_GOOD], [STATUS.BOUNCED, COLOR_BAD], [STATUS.ERROR, COLOR_BAD]]
+      .forEach(function (p) {
+        rules.push(SpreadsheetApp.newConditionalFormatRule()
+          .whenTextStartsWith(p[0]).setBackground(p[1]).setRanges([range]).build());
+      });
+    sheet.setConditionalFormatRules(rules);
+  } catch (ignore) { /* colors are cosmetic; never block a send over them */ }
 }
 
 function guessEmailColumn_(table) {
