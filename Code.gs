@@ -78,13 +78,20 @@ const FOLLOW_UP = {                       // who a follow-up goes to, by the row
 function onOpen() {
   SpreadsheetApp.getUi()
     .createMenu('Mail Merge')
-    .addItem('Start mail merge', 'showSidebar')
+    .addItem('Start mail merge', 'showMerge')
     .addItem('Check replies & bounces', 'updateTracking')
     .addSeparator()
     .addItem('Emails left today', 'showQuota')
     .addToUi();
 }
 
+/** Menu item. Shows the loading panel in the middle of the screen; the panel opens the sidebar. */
+function showMerge() {
+  const html = HtmlService.createHtmlOutput(LOADING_HTML).setWidth(360).setHeight(250);
+  SpreadsheetApp.getUi().showModalDialog(html, 'Open Merge');
+}
+
+/** Called by the loading panel. */
 function showSidebar() {
   const html = HtmlService.createHtmlOutput(SIDEBAR_HTML).setTitle('Open Merge');
   SpreadsheetApp.getUi().showSidebar(html);
@@ -299,7 +306,7 @@ function runMerge_(cfg) {
   const table = readTable_(sheet);
 
   const emailIdx = table.headers.indexOf(cfg.emailColumn);
-  if (emailIdx < 0) throw new Error('Could not find the column "' + cfg.emailColumn + '". Reopen the sidebar.');
+  if (emailIdx < 0) throw new Error('Could not find the column "' + cfg.emailColumn + '". Close Open Merge and start it again.');
 
   const template = loadTemplate_(cfg.draftId);
   checkMarkers_(template, table.headers);
@@ -849,7 +856,7 @@ function getSheetById_(id) {
   for (let i = 0; i < sheets.length; i++) {
     if (sheets[i].getSheetId() === id) return sheets[i];
   }
-  throw new Error('That sheet tab no longer exists. Close and reopen the sidebar.');
+  throw new Error('That sheet tab no longer exists. Close Open Merge and start it again.');
 }
 
 /** Reads the sheet as displayed, so dates and currency merge exactly as they look. */
@@ -1073,6 +1080,139 @@ function checkMarkers_(template, headers) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Loading panel                                                       */
+/* ------------------------------------------------------------------ */
+
+const LOADING_HTML = `<!DOCTYPE html>
+<html>
+<head>
+<base target="_top">
+<style>
+  body { font: 13px/1.45 "Google Sans", Roboto, Arial, sans-serif; color: #202124; margin: 0; }
+  .hint { color: #5f6368; font-size: 12px; margin-top: 4px; text-align: center; padding: 0 16px; }
+
+  /* Startup animation, 5.7 seconds at 60 frames a second (342 frames): the envelope
+     flies in back-first, turns and comes into focus, opens the way a real envelope
+     does, and the person stands up and waves. Percentages are frame / 342. */
+  #splash { position: fixed; top: 0; right: 0; bottom: 0; left: 0; background: #fff; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; }
+  .om { position: relative; width: 112px; height: 112px; animation: omIn .2s ease-out both; }
+  .om-disc, .om-person, .om-fly { position: absolute; top: 8px; left: 8px; width: 96px; height: 96px; }
+  .om::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; border-radius: 50%; border: 3px solid #d9e6f8; border-top-color: #1668d8; animation: omSpin .9s linear infinite; }
+  .om-fly { perspective: 300px; animation: omFocus 5.7s both; }
+  .om-env { position: absolute; top: 0; left: 0; width: 100%; height: 100%; transform-origin: 50% 65%; transform-style: preserve-3d; animation: omFly 5.7s both; }
+  /* will-change makes the browser draw the envelope at full size once, then shrink it.
+     Without it the envelope is drawn small at the start and stretched: blocky until it lands. */
+  .om-env svg { position: absolute; top: 0; left: 0; width: 100%; height: 100%; -webkit-backface-visibility: hidden; backface-visibility: hidden; will-change: transform; }
+  .om-back { transform: rotateY(180deg); }
+  .om-person { animation: omShow 5.7s both; }
+  .om-inside { animation: omFade 5.7s both; }
+  .om-flap { transform-box: fill-box; transform-origin: 50% 0; animation: omFlap 5.7s both; }
+  .om-flap-out { animation: omFaceOut 5.7s both; }
+  .om-flap-in { animation: omFaceIn 5.7s both; }
+  .om-body { animation: omRise 5.7s both; }
+  .om-armL { animation: omArmL 5.7s both; }
+  .om-armR { animation: omArmR 5.7s both; }
+  @keyframes omIn { from { opacity: 0; transform: scale(.92); } }
+  @keyframes omSpin { to { transform: rotate(360deg); } }
+  /* Frames 6 to 78: the envelope flies in. Visible by frame 21, sharp by frame 72. */
+  @keyframes omFocus {
+    0%, 1.754% { filter: blur(6px); opacity: 0; animation-timing-function: cubic-bezier(.2, .7, .2, 1); }
+    6.14% { opacity: 1; }
+    21.053%, 100% { filter: none; opacity: 1; }
+  }
+  @keyframes omFly {
+    0%, 1.754% { transform: translateZ(-900px) rotateY(-180deg); animation-timing-function: cubic-bezier(.2, .7, .2, 1); }
+    22.807%, 100% { transform: translateZ(0) rotateY(0deg); }
+  }
+  @keyframes omShow { 0%, 22.8% { opacity: 0; } 22.807%, 100% { opacity: 1; } }
+  /* Closed until frame 90, the flap swings up on its top edge to frame 138, then
+     it and the inside of the envelope fade out by frame 168. */
+  @keyframes omFlap {
+    0%, 26.316% { transform: scaleY(1); opacity: 1; animation-timing-function: ease-in-out; }
+    40.351% { transform: scaleY(-1); opacity: 1; }
+    49.123%, 100% { transform: scaleY(-1); opacity: 0; }
+  }
+  @keyframes omFade { 0%, 40.351% { opacity: 1; } 49.123%, 100% { opacity: 0; } }
+  /* The flap is edge-on at frame 114, halfway through its swing: show its inner face from there. */
+  @keyframes omFaceOut { 0%, 33.33% { opacity: 1; } 33.34%, 100% { opacity: 0; } }
+  @keyframes omFaceIn { 0%, 33.33% { opacity: 0; } 33.34%, 100% { opacity: 1; } }
+  /* Frames 168 to 222: the person stands up, only after the fade has finished. */
+  @keyframes omRise {
+    0%, 49.123% { transform: translateY(60px); animation-timing-function: cubic-bezier(.34, 1.4, .64, 1); }
+    64.912%, 100% { transform: translateY(0); }
+  }
+  /* At rest for 12 frames (222 to 234), arms up by 270, held to 306, down by 342. */
+  @keyframes omArmL {
+    0%, 68.421% { transform: rotate(0deg); animation-timing-function: cubic-bezier(.34, 1.56, .64, 1); }
+    78.947%, 89.474% { transform: rotate(150deg); animation-timing-function: ease-in-out; }
+    100% { transform: rotate(0deg); }
+  }
+  @keyframes omArmR {
+    0%, 68.421% { transform: rotate(0deg); animation-timing-function: cubic-bezier(.34, 1.56, .64, 1); }
+    78.947%, 89.474% { transform: rotate(-150deg); animation-timing-function: ease-in-out; }
+    100% { transform: rotate(0deg); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .om, .om-fly, .om-env, .om-person, .om-inside, .om-flap, .om-flap-out, .om-flap-in, .om-body, .om-armL, .om-armR { animation-duration: .01s; }
+    .om::after { animation-duration: 3s; }
+  }
+  /* end startup animation */
+</style>
+</head>
+<body>
+  <div id="splash" role="status" aria-label="Loading Open Merge">
+    <div class="om" aria-hidden="true">
+      <svg class="om-disc" viewBox="0 0 120 120"><circle cx="60" cy="60" r="60" fill="#1668d8"></circle></svg>
+      <svg class="om-person" viewBox="0 0 120 120">
+        <defs><clipPath id="omClip"><rect x="0" y="0" width="120" height="90"></rect></clipPath></defs>
+        <g clip-path="url(#omClip)">
+          <g class="om-body">
+            <g transform="translate(45 62)"><path class="om-armL" d="M0 0V23" fill="none" stroke="#a7c6f0" stroke-width="8" stroke-linecap="round"></path></g>
+            <g transform="translate(75 62)"><path class="om-armR" d="M0 0V23" fill="none" stroke="#a7c6f0" stroke-width="8" stroke-linecap="round"></path></g>
+            <circle cx="60" cy="35" r="12" fill="#a7c6f0"></circle>
+            <path d="M38 100V66Q38 54 50 54H70Q82 54 82 66V100Z" fill="#a7c6f0"></path>
+          </g>
+        </g>
+      </svg>
+      <div class="om-fly"><div class="om-env">
+        <svg class="om-front" viewBox="0 0 120 120">
+          <path class="om-inside" d="M30 64H90V92H30Z" fill="#d9e6f8" stroke="#d9e6f8" stroke-width="8" stroke-linejoin="round"></path>
+          <path d="M30 64L60 84L90 64V92H30Z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"></path>
+          <g class="om-flap">
+            <path class="om-flap-out" d="M28 60H92L62.4 85.8Q60 87.8 57.6 85.8Z" fill="#fff"></path>
+            <path class="om-flap-out" d="M28 60L57.6 85.8Q60 87.8 62.4 85.8L92 60" fill="none" stroke="#1668d8" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"></path>
+            <path class="om-flap-in" d="M28 60H92L62.4 85.8Q60 87.8 57.6 85.8Z" fill="#d9e6f8"></path>
+          </g>
+        </svg>
+        <svg class="om-back" viewBox="0 0 120 120">
+          <path d="M30 64H90V92H30Z" fill="#fff" stroke="#fff" stroke-width="8" stroke-linejoin="round"></path>
+          <rect x="77" y="65" width="10" height="11" rx="1.5" fill="#1668d8"></rect>
+          <rect x="36" y="76" width="30" height="3.5" rx="1.75" fill="#a7c6f0"></rect>
+          <rect x="36" y="84" width="20" height="3.5" rx="1.75" fill="#a7c6f0"></rect>
+        </svg>
+      </div></div>
+    </div>
+    <div class="hint" id="splashText">Getting your drafts and sheet…</div>
+  </div>
+  <!-- end splash -->
+
+<script>
+  // Open the sidebar straight away, so it loads behind this panel. Close the panel
+  // once the 5.7 second animation has played (or quickly, if motion is turned off).
+  var started = Date.now();
+  var still = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  var hold = still ? 800 : 5800;
+  function closeSoon() {
+    setTimeout(function () { google.script.host.close(); }, Math.max(0, hold - (Date.now() - started)));
+  }
+  google.script.run.withSuccessHandler(closeSoon).withFailureHandler(function (e) {
+    document.getElementById('splashText').textContent = (e && e.message) || String(e);
+  }).showSidebar();
+</script>
+</body>
+</html>`;
+
+/* ------------------------------------------------------------------ */
 /* Sidebar                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1090,9 +1230,9 @@ const SIDEBAR_HTML = `<!DOCTYPE html>
   input[type=text], input[type=datetime-local], select { width: 100%; padding: 7px 8px; border: 1px solid #c4c7c5; border-radius: 6px; font: inherit; background: #fff; }
   .row { display: flex; gap: 6px; }
   .row select, .row input { flex: 1; min-width: 0; }
-  button { font: inherit; font-weight: 600; border-radius: 18px; padding: 8px 14px; cursor: pointer; border: 1px solid #c4c7c5; background: #fff; color: #0b57d0; }
+  button { font: inherit; font-weight: 600; border-radius: 18px; padding: 8px 14px; cursor: pointer; border: 1px solid #c4c7c5; background: #fff; color: #1668d8; }
   button.icon { border-radius: 6px; padding: 6px 9px; }
-  button.primary { background: #0b57d0; border-color: #0b57d0; color: #fff; }
+  button.primary { background: #1668d8; border-color: #1668d8; color: #fff; }
   button.armed { background: #b3261e; border-color: #b3261e; color: #fff; }
   button.link { border: 0; padding: 0; background: none; font-weight: 400; text-decoration: underline; }
   button:disabled { opacity: .5; cursor: default; }

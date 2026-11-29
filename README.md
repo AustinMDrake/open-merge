@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/logo-dark.svg">
+    <img src="brand/logo.svg" alt="Open Merge" width="380">
+  </picture>
+</p>
+
 # Open Merge
 
 A free, open-source mail merge for Gmail that runs inside Google Sheets.

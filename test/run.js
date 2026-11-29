@@ -108,7 +108,7 @@ const ctx = {
   HtmlService: {},
 };
 vm.createContext(ctx);
-vm.runInContext(src + '\n;this.api = {getSetup, countReady, sendMerge, scheduleMerge, cancelSchedule, saveTrackingUrl, openMergeScheduledRun, doGet, updateTracking, openMergeAutoTrack, SIDEBAR_HTML};', ctx);
+vm.runInContext(src + '\n;this.api = {getSetup, countReady, sendMerge, scheduleMerge, cancelSchedule, saveTrackingUrl, openMergeScheduledRun, doGet, updateTracking, openMergeAutoTrack, SIDEBAR_HTML, LOADING_HTML, showMerge, showSidebar};', ctx);
 const api = ctx.api;
 const status = r => sheet.grid[r - 1][5] || '';
 const base = { sheetId: 7, draftId: 'd1', emailColumn: 'Email', senderName: 'Austin', from: '' };
@@ -361,5 +361,16 @@ assert.ok(js.includes("join('\\n\\n')"));
  'ready', 'readyWord', 'quota', 'test', 'send', 'when', 'schedule', 'job', 'jobText', 'cancelJob', 'lastRun', 'msg', 'sheetName', 'refresh']
   .forEach(id => assert.ok(api.SIDEBAR_HTML.includes('id="' + id + '"'), 'sidebar is missing #' + id));
 (js.match(/el\('([A-Za-z]+)'\)/g) || []).forEach(m => { const id = m.slice(4, -2); assert.ok(api.SIDEBAR_HTML.includes('id="' + id + '"'), 'script refers to missing #' + id); });
+
+// ---------------------------------------------------------------- loading panel
+const shown = [];
+ctx.HtmlService.createHtmlOutput = h => { const o = { h, setWidth() { return o; }, setHeight() { return o; }, setTitle() { return o; } }; return o; };
+const ui = ctx.SpreadsheetApp.getUi; ctx.SpreadsheetApp.getUi = () => ({ showModalDialog: o => shown.push(['dialog', o.h]), showSidebar: o => shown.push(['sidebar', o.h]) });
+api.showMerge(); api.showSidebar(); ctx.SpreadsheetApp.getUi = ui;
+assert.deepEqual(shown, [['dialog', api.LOADING_HTML], ['sidebar', api.SIDEBAR_HTML]], 'the menu opens the loading panel; the panel opens the sidebar');
+const ljs = api.LOADING_HTML.match(/<script>([\s\S]*)<\/script>/)[1];
+new vm.Script(ljs);
+assert.ok(/\.showSidebar\(\)/.test(ljs) && /google\.script\.host\.close\(\)/.test(ljs), 'the loading panel opens the sidebar, then closes itself');
+assert.ok(!/splash/i.test(api.SIDEBAR_HTML), 'the sidebar no longer carries the startup animation');
 
 console.log('ALL CHECKS PASSED');
